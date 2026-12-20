@@ -138,7 +138,8 @@ PixelHistoryResult pixelHistory(
     auto* ctrl = session.controller();
     uint32_t actualEventId = eventId.value_or(session.currentEventId());
     if (eventId.has_value())
-        ctrl->SetFrameEvent(*eventId, true);
+        session.setFrameEvent(*eventId, true);
+        session.markReplayDirty();
 
     auto target = resolveTarget(ctrl, targetIndex, actualEventId, x, y);
 
@@ -183,7 +184,8 @@ PickPixelResult pickPixel(
     auto* ctrl = session.controller();
     uint32_t actualEventId = eventId.value_or(session.currentEventId());
     if (eventId.has_value())
-        ctrl->SetFrameEvent(*eventId, true);
+        session.setFrameEvent(*eventId, true);
+        session.markReplayDirty();
 
     auto target = resolveTarget(ctrl, targetIndex, actualEventId, x, y);
 

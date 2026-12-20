@@ -32,7 +32,7 @@ STAGE = field("string", enum=["vs", "hs", "ds", "gs", "ps", "cs"])
 # editor mutation or optional decompiler bundled by the upstream repository.
 GUI_SCHEMAS = {
     "get_capture_status": schema(),
-    "find_events": schema({"q": field("string"), "marker": field("string"), "eid_min": EID, "eid_max": EID, "limit": field("integer", minimum=1, maximum=10000)}),
+    "find_events": schema({"q": field("string"), "marker": field("string"), "action_types": field("array", items=field("string", enum=["Draw", "Dispatch", "Clear", "Copy", "Marker", "All"]), minItems=1, maxItems=6, uniqueItems=True), "eid_min": EID, "eid_max": EID, "limit": field("integer", minimum=1, maximum=10000)}),
     "inspect_pipeline_state": schema({"eid": EID}, ["eid"]),
     "get_draw_packet": schema({"eid": EID, "include_shader_code": field("boolean")}, ["eid"]),
     "inspect_shader": schema({"eid": EID, "stage": STAGE}, ["eid", "stage"]),

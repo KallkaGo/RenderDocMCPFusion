@@ -1,9 +1,11 @@
 #include "core/session.h"
 #include "core/shader_edit.h"
 #include "core/errors.h"
+#include "core/pass_analysis.h"
 
 // RenderDoc headers — guarded by RENDERDOC_DIR at build time
 #include <renderdoc_replay.h>
+#include <cstring>
 
 namespace renderdoc::core {
 
@@ -66,6 +68,11 @@ void Session::closeCurrent() {
         m_captureFile = nullptr;
     }
     m_currentEventId = 0;
+    m_replayDirty = true;
+    m_texturesById.clear();
+    m_resourceNamesById.clear();
+    m_passRanges.clear();
+    m_passRangesLoaded = false;
     m_capturePath.clear();
     m_totalEvents = 0;
     m_api = GraphicsApi::Unknown;
@@ -103,6 +110,17 @@ CaptureInfo Session::open(const std::string& path) {
 
     m_controller = controller;
     m_capturePath = path;
+
+    for (const auto &texture : m_controller->GetTextures()) {
+        uint64_t rawId = 0;
+        std::memcpy(&rawId, &texture.resourceId, sizeof(rawId));
+        m_texturesById.emplace(rawId, CachedTextureDescription{texture.width, texture.height});
+    }
+    for (const auto &resource : m_controller->GetResources()) {
+        uint64_t rawId = 0;
+        std::memcpy(&rawId, &resource.resourceId, sizeof(rawId));
+        m_resourceNamesById.emplace(rawId, std::string(resource.name.c_str()));
+    }
 
     // Gather metadata
     auto apiProps = m_controller->GetAPIProperties();
@@ -153,6 +171,31 @@ ICaptureFile* Session::captureFile() const {
 }
 
 uint32_t Session::currentEventId() const { return m_currentEventId; }
+void Session::setFrameEvent(uint32_t eventId, bool force) const {
+    if (!m_controller)
+        throw CoreError(CoreError::Code::NoCaptureOpen, "No capture is currently open");
+    if (!force && !m_replayDirty && m_currentEventId == eventId)
+        return;
+    const bool wasDirty = m_replayDirty;
+    m_replayDirty = true;
+    m_controller->SetFrameEvent(eventId, force || wasDirty);
+    m_currentEventId = eventId;
+    m_replayDirty = false;
+}
+const std::unordered_map<uint64_t, CachedTextureDescription>& Session::texturesById() const {
+    controller();
+    return m_texturesById;
+}
+const std::unordered_map<uint64_t, std::string>& Session::resourceNamesById() const {
+    controller();
+    return m_resourceNamesById;
+}
+const std::vector<PassRange>& Session::cachedPassRanges() const {
+    controller();
+    if (!m_passRangesLoaded)
+        m_passRanges = enumeratePassRanges(*this);
+    return m_passRanges;
+}
 const std::string& Session::capturePath() const { return m_capturePath; }
 
 std::string Session::exportDir() const {

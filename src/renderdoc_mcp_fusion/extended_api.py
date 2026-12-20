@@ -81,11 +81,131 @@ for _public, _native, _description, _spec in DEFINITIONS:
     _public_schema = deepcopy(_spec)
     _public_schema["properties"] = {PARAM_NAMES.get(key, key): value for key, value in _public_schema["properties"].items()}
     _public_schema["required"] = [PARAM_NAMES.get(key, key) for key in _public_schema["required"]]
-    PUBLIC_EXTRA_SPECS.append((_public, "GUI: " + _description, _public_schema))
+    PUBLIC_EXTRA_SPECS.append((_public, ("GUI and headless: " if _public in {"get_frame_summary","get_textures","get_buffers","get_resources","get_texture_info","find_draws_by_resource","find_draws_by_texture","get_debug_messages","get_texture_minmax"} else "GUI: ") + _description, _public_schema))
 
 
 async def dispatch_extended(router, selected, name, arguments):
     from .errors import require
+    headless_names = {
+        "get_frame_summary", "get_textures", "get_buffers", "get_resources",
+        "get_texture_info", "find_draws_by_resource", "find_draws_by_texture",
+        "get_debug_messages", "get_texture_minmax",
+    }
+    if router.session.backend == "headless" and name in headless_names:
+        a = arguments
+        if name == "get_frame_summary":
+            limit = int(a.get("limit", 100))
+            raw = await selected.call("list_passes", {})
+            passes = raw.get("passes", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            sliced = passes[:limit]
+            return {
+                "passes": sliced, "count": len(sliced), "total": len(passes),
+                "truncated": len(passes) > limit,
+                "semantics": "headless_pass_list",
+                "missing_fields": ["gui_pass_packet_io", "representative_draw"],
+            }
+        if name in {"get_textures", "get_buffers", "get_resources"}:
+            typ = {"get_textures": "Texture", "get_buffers": "Buffer"}.get(name)
+            offset = int(a.get("offset", 0))
+            limit = int(a.get("limit", 100))
+            raw = await selected.call("list_resources", {"type": typ} if typ else {})
+            all_items = raw.get("resources", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            total = len(all_items)
+            end = min(total, offset + limit)
+            out = {
+                "items": all_items[offset:end],
+                "offset": offset, "limit": limit, "total": total,
+                "next_offset": end if end < total else None,
+                "semantics": "headless_resource_summary",
+            }
+            if name == "get_textures":
+                out["missing_fields"] = ["mips", "arraysize", "ms_samples", "depth"]
+            return out
+        if name == "get_texture_info":
+            return {
+                "result": await selected.call("get_resource_info", {"resourceId": a["resource_id"]}),
+                "semantics": "headless_resource_info",
+            }
+        if name in {"find_draws_by_resource", "find_draws_by_texture"}:
+            usage_res = await selected.call("get_resource_usage", {"resourceId": a["resource_id"]})
+            entries = usage_res.get("entries", []) if isinstance(usage_res, dict) else (usage_res if isinstance(usage_res, list) else [])
+            lo = int(a.get("eid_min", 0) or 0)
+            hi = int(a.get("eid_max", 0xffffffff) if a.get("eid_max") is not None else 0xffffffff)
+            after = int(a.get("after_eid", 0) or 0)
+            limit = int(a.get("limit", 64) or 64)
+            usage_filter = str(a.get("usage", "")).lower()
+
+            # Cross-filter against real draw events (cached per headless session epoch)
+            cache_key = (router.session.id, router.session.epoch)
+            draw_cache = getattr(router, "_headless_draw_ids_cache", None)
+            if draw_cache is None or draw_cache[0] != cache_key:
+                draws_raw = await selected.call("list_draws", {"limit": 10000})
+                draw_list = draws_raw.get("draws", []) if isinstance(draws_raw, dict) else []
+                draw_ids = {int(d.get("eventId", 0)) for d in draw_list if isinstance(d, dict)}
+                router._headless_draw_ids_cache = (cache_key, draw_ids)
+            else:
+                draw_ids = draw_cache[1]
+
+            non_draw_tokens = ("clear", "copy", "resolve", "barrier", "discard", "genmips", "present")
+            allow_non_draws = bool(usage_filter) and any(tok in usage_filter for tok in non_draw_tokens)
+            grouped = {}
+            non_draw_count = 0
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                eid_val = int(entry.get("eventId", 0) or 0)
+                if not (lo <= eid_val <= hi and eid_val > after):
+                    continue
+                usage_str = str(entry.get("usage", ""))
+                if usage_filter and usage_filter not in usage_str.lower():
+                    continue
+                is_draw = eid_val in draw_ids
+                if not is_draw:
+                    non_draw_count += 1
+                    if not allow_non_draws:
+                        continue
+                grouped.setdefault(eid_val, []).append({"usage": usage_str})
+            ordered_eids = sorted(grouped)
+            selected_eids = ordered_eids[:limit]
+            truncated = len(ordered_eids) > limit
+            items = [{"eid": e, "usage": grouped[e], "is_draw": e in draw_ids} for e in selected_eids]
+            return {
+                "rid": a["resource_id"],
+                "source": "headless.get_resource_usage",
+                "items": items,
+                "count": len(items),
+                "total": len(ordered_eids),
+                "non_draw_usage_count": non_draw_count,
+                "includes_non_draw_events": allow_non_draws,
+                "next_after_eid": selected_eids[-1] if truncated else None,
+                "complete": not truncated,
+                "semantics": "headless_resource_usage_filtered" if allow_non_draws else "headless_draw_filtered_usage",
+            }
+        if name == "get_debug_messages":
+            offset = int(a.get("offset", 0))
+            limit = int(a.get("limit", 100))
+            raw = await selected.call("get_log", {})
+            msgs = raw.get("messages", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            total = len(msgs)
+            end = min(total, offset + limit)
+            return {
+                "items": msgs[offset:end],
+                "offset": offset, "limit": limit, "total": total,
+                "next_offset": end if end < total else None,
+                "semantics": "headless_log",
+            }
+        if name == "get_texture_minmax":
+            require(a.get("sample", 0) == 0 and a.get("type_cast") in (None, "Typeless"),
+                    "UNSUPPORTED_OPERATION", "Headless texture minmax supports only sample 0 and typeless cast")
+            return {
+                "result": await selected.call("get_texture_stats", {
+                    "resourceId": a["resource_id"],
+                    "eventId": a["event_id"],
+                    "mip": int(a.get("mip", 0)),
+                    "slice": int(a.get("slice_index", 0)),
+                }),
+                "semantics": "headless_texture_stats",
+            }
     require(router.session.backend == "gui", "UNSUPPORTED_OPERATION",
             name + " requires GUI replay; open this capture with backend='gui'. "
             "Use list_backend_tools for available headless operations.")

@@ -126,6 +126,22 @@ def record_is_live(record):
             and health.get("version") == record.get("version")
             and health.get("instance_id") == record["instance_id"] and health.get("pid") == record["pid"])
 
+def record_liveness(config, record):
+    """Classify a record without treating transient health failures as death."""
+    try:
+        health = _request(record)
+    except (TimeoutError, urllib.error.URLError, ConnectionError, OSError, ValueError):
+        running = process_is_running(config, record)
+        return "dead" if running is False else "unknown"
+    if not isinstance(health, dict):
+        return "unknown"
+    expected = (health.get("service") == "renderdoc-mcp-fusion" and
+                health.get("transport") == "streamable-http" and
+                health.get("version") == record.get("version"))
+    if not expected or health.get("instance_id") != record.get("instance_id") or health.get("pid") != record.get("pid"):
+        return "dead"
+    return "live"
+
 
 def update_connector(record, client_id, *, release=False):
     """Refresh or release one connector lease on an existing Hub only."""
@@ -384,6 +400,7 @@ def _child_environment(config, spec):
             "RENDERDOC_FUSION_GUI_AUTOSTART": "1" if config.gui_autostart else "0",
             "RENDERDOC_FUSION_GUI_VISIBLE": "1" if config.gui_visible else "0",
             "RENDERDOC_FUSION_GUI_START_TIMEOUT": str(config.gui_start_timeout),
+            "RENDERDOC_FUSION_HEADLESS_IDLE_TIMEOUT": str(config.headless_idle_timeout),
             "RENDERDOC_FUSION_PROFILE": "1" if os.environ.get("RENDERDOC_FUSION_PROFILE") == "1" else "0"}
 
 

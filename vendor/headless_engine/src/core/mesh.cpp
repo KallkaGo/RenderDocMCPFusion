@@ -130,7 +130,8 @@ MeshData exportMesh(const Session& session, uint32_t eventId, MeshStage stage) {
         throw CoreError(CoreError::Code::NoCaptureOpen,
                         "No capture is open. Call open_capture first.");
 
-    ctrl->SetFrameEvent(eventId, true);
+    session.setFrameEvent(eventId, true);
+    session.markReplayDirty();
 
     ::MeshFormat meshFmt = ctrl->GetPostVSData(0, 0, toRdcMeshStage(stage));
 

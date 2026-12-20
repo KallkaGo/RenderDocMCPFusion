@@ -152,8 +152,7 @@ EventInfo gotoEvent(Session& session, uint32_t eventId) {
         throw CoreError(CoreError::Code::InvalidEventId,
                         "Event ID " + std::to_string(eventId) + " not found.");
 
-    ctrl->SetFrameEvent(eventId, true);
-    session.setCurrentEventId(eventId);
+    session.setFrameEvent(eventId, true);
 
     return makeEventInfo(*action);
 }

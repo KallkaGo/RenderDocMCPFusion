@@ -6,7 +6,8 @@
   "binarySource": "local-build",
   "archiveSha256": "503c80f85ba4773958dbab89e45ea6b074b403152c66e86cc44930351fa32a36",
   "sourcePatches": [
-    "Windows CLI: convert UTF-16 command-line arguments to UTF-8 before parsing and RenderDoc capture access."
+    "Windows CLI: convert UTF-16 command-line arguments to UTF-8 before parsing and RenderDoc capture access.",
+    "Phase 2 headless replay performance: capture-lifetime texture/resource/pass indexes and dirty-aware SetFrameEvent fast path; rebuilt with MSVC 19.51 against RenderDoc v1.46."
   ],
   "buildMode": "local-msvc",
   "licenses": [
@@ -17,8 +18,8 @@
   "files": {
     "d3dcompiler_47.dll": "e407b9ffadef47e87994dc488214f75405cf04ee99589f2315fc7ab99fd1dfe2",
     "dbghelp.dll": "1387a9f99c2f4342dea0d68208081f936b10a0049d28478c896b808c5c13d057",
-    "renderdoc-cli.exe": "b1cf0c8e4d96803f13cd738e87d0576df132f14fd2a40c20696e3b1d5e89b7e0",
-    "renderdoc-mcp.exe": "1c246377d45d43094e86c06e2b276ec441487b2481970a7666795ca9e5c92639",
+    "renderdoc-cli.exe": "6b8f6dbf1ea37e2426bfb52f5016775ca3bb46ce5d9fff7ce2030c2e76623d07",
+    "renderdoc-mcp.exe": "f0468d16bc4d1e9637436a62dc73b81fe7c8aed1f73349724f0a47e7e6f65198",
     "renderdoc.dll": "195addfdd8aee0c657ba158d26305a5445eb26886a1a4e85c4edba2e7773bdac",
     "renderdoc.json": "1cad6c50fd65f5dbdcb457aeac8a1c6ee5470d66655c6cbf0929f5b807b18bdc",
     "symsrv.dll": "1d91eab8b40e70c7db6d53d3b15d50bf0784f113307307395302333003b63d98",

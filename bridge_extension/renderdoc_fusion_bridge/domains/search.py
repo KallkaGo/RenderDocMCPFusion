@@ -12,6 +12,9 @@ class EventSearchMixin:
         eid_min = int(params.get("eid_min", 0) or 0)
         eid_max = int(params.get("eid_max", 0) or 0)
         limit = int(params.get("limit", 50) or 50)
+        requested_types = params.get("action_types")
+        action_types = set(requested_types or []) if isinstance(requested_types, list) else set()
+        filter_types = bool(action_types) and "All" not in action_types
 
         items = []
 
@@ -34,16 +37,39 @@ class EventSearchMixin:
                     eid_min,
                     eid_max,
                 ):
-                    items.append(
-                        {
+                    item_type = self._action_type(action)
+                    if filter_types and item_type not in action_types:
+                        pass
+                    else:
+                        item = {
                             "eid": action.eventId,
                             "name": name,
-                            "type": self._action_type(action),
+                            "type": item_type,
                             "marker": marker_path,
                         }
-                    )
-                    if len(items) >= limit:
-                        return True
+                        if item_type == "Clear":
+                            outputs = []
+                            for idx, rid in enumerate(getattr(action, "outputs", None) or []):
+                                rid_str = str(rid)
+                                if rid_str and "Null" not in rid_str and rid_str != "ResourceId::0":
+                                    try:
+                                        resource_name = self.ctx.GetResourceName(rid)
+                                    except Exception:
+                                        resource_name = rid_str
+                                    outputs.append({"slot": idx, "rid": rid_str, "name": resource_name})
+                            depth = getattr(action, "depthOut", None)
+                            depth_str = str(depth) if depth is not None else ""
+                            depth_out = None
+                            if depth_str and "Null" not in depth_str and depth_str != "ResourceId::0":
+                                try:
+                                    depth_name = self.ctx.GetResourceName(depth)
+                                except Exception:
+                                    depth_name = depth_str
+                                depth_out = {"rid": depth_str, "name": depth_name}
+                            item.update({"outputs": outputs, "depth_out": depth_out, "outputs_available": True})
+                        items.append(item)
+                        if len(items) >= limit:
+                            return True
 
                 if len(action.children) > 0:
                     stop = visit(action.children, current_markers)
@@ -137,6 +163,10 @@ class EventSearchMixin:
             return "Dispatch"
         if "Drawcall" in flags or "Draw" in flags:
             return "Draw"
+        if "Clear" in flags:
+            return "Clear"
+        if "Copy" in flags or "Resolve" in flags:
+            return "Copy"
         if len(action.children) > 0 and action.flags == 0:
             return "Marker"
         return "Action"

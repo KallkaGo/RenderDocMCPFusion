@@ -69,31 +69,22 @@ PipelineState getPipelineState(const Session& session,
     auto* ctrl = session.controller(); // throws NoCaptureOpen if not open
 
     if (eventId.has_value())
-        ctrl->SetFrameEvent(*eventId, true);
+        session.setFrameEvent(*eventId, false);
 
     // Cache texture & resource lists for RT info lookups.
-    const auto& textures  = ctrl->GetTextures();
-    const auto& resources = ctrl->GetResources();
+    const auto& textures  = session.texturesById();
+    const auto& resources = session.resourceNamesById();
 
     auto fillRTInfo = [&](RenderTargetInfo& rti) {
         uint64_t rawId = rti.id;
-        for (int i = 0; i < textures.count(); i++) {
-            uint64_t tid = 0;
-            std::memcpy(&tid, &textures[i].resourceId, sizeof(tid));
-            if (tid == rawId) {
-                rti.width  = textures[i].width;
-                rti.height = textures[i].height;
-                break;
-            }
+        auto texture = textures.find(rawId);
+        if (texture != textures.end()) {
+            rti.width = texture->second.width;
+            rti.height = texture->second.height;
         }
-        for (int i = 0; i < resources.count(); i++) {
-            uint64_t rid = 0;
-            std::memcpy(&rid, &resources[i].resourceId, sizeof(rid));
-            if (rid == rawId) {
-                rti.name = resources[i].name.c_str();
-                break;
-            }
-        }
+        auto resource = resources.find(rawId);
+        if (resource != resources.end())
+            rti.name = resource->second;
     };
 
     APIProperties props = ctrl->GetAPIProperties();
@@ -501,7 +492,7 @@ std::map<ShaderStage, StageBindings> getBindings(const Session& session,
     auto* ctrl = session.controller(); // throws NoCaptureOpen if not open
 
     if (eventId.has_value())
-        ctrl->SetFrameEvent(*eventId, true);
+        session.setFrameEvent(*eventId, false);
 
     APIProperties props = ctrl->GetAPIProperties();
     std::map<ShaderStage, StageBindings> result;

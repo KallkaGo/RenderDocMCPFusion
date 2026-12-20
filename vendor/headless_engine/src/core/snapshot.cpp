@@ -67,7 +67,8 @@ SnapshotResult exportSnapshot(Session& session, uint32_t eventId,
         throw CoreError(CoreError::Code::NoCaptureOpen,
                         "No capture is open. Call open_capture first.");
 
-    ctrl->SetFrameEvent(eventId, true);
+    session.setFrameEvent(eventId, true);
+    session.markReplayDirty();
 
     fs::create_directories(outputDir);
 

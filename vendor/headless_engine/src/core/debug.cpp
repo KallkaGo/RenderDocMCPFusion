@@ -181,7 +181,8 @@ ShaderDebugResult debugPixel(
     uint32_t primitive) {
 
     auto* ctrl = session.controller();
-    ctrl->SetFrameEvent(eventId, true);
+    session.setFrameEvent(eventId, true);
+    session.markReplayDirty();
 
     DebugPixelInputs inputs;
     inputs.sample    = ~0U;
@@ -225,7 +226,8 @@ ShaderDebugResult debugVertex(
     uint32_t view) {
 
     auto* ctrl = session.controller();
-    ctrl->SetFrameEvent(eventId, true);
+    session.setFrameEvent(eventId, true);
+    session.markReplayDirty();
 
     uint32_t idx = (index == 0xFFFFFFFF) ? vertexId : index;
 
@@ -264,7 +266,8 @@ ShaderDebugResult debugThread(
     bool fullTrace) {
 
     auto* ctrl = session.controller();
-    ctrl->SetFrameEvent(eventId, true);
+    session.setFrameEvent(eventId, true);
+    session.markReplayDirty();
 
     const auto& rootActions = ctrl->GetRootActions();
     const ActionDescription* action = findActionByEventId(rootActions, eventId);

@@ -19,6 +19,7 @@ CAPTURE_TOOLS = {
     "get_pipeline_state", "get_shader_info", "get_bindings", "get_cbuffer_data",
     "export_buffer", "export_texture", "export_mesh", "export_render_target",
     "call_backend_tool", "release_capture",
+    "batch_query",
 }
 CAPTURE_TOOLS.update(PUBLIC_TO_NATIVE)
 METADATA_TOOLS = {"get_backend_status", "get_capture_status", "list_backend_tools"}
@@ -41,11 +42,11 @@ class _Entry:
 
 
 class SharedRouter:
-    def __init__(self, config, *, router_factory=Router, idle_timeout=300,
+    def __init__(self, config, *, router_factory=Router, idle_timeout=None,
                  clock=time.monotonic, max_captures=32, keep_alive=False):
         self.config = config
         self.router_factory = router_factory
-        self.idle_timeout = idle_timeout
+        self.idle_timeout = config.headless_idle_timeout if idle_timeout is None else idle_timeout
         self.clock = clock
         self.max_captures = max_captures
         self.keep_alive = keep_alive

@@ -37,13 +37,13 @@ TextureStats getTextureStats(
     auto* ctrl = session.controller();
 
     if (eventId.has_value())
-        ctrl->SetFrameEvent(*eventId, true);
+        session.setFrameEvent(*eventId, false);
 
     ::ResourceId rid = fromResourceId(resourceId);
 
-    // Find texture description by iterating all textures
-    auto textures = ctrl->GetTextures();
+    // Resolve the full RenderDoc texture description for format metadata.
     TextureDescription tex;
+    auto textures = ctrl->GetTextures();
     bool found = false;
     for (int i = 0; i < textures.count(); i++) {
         if (textures[i].resourceId == rid) {

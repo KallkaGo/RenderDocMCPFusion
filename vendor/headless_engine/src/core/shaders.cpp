@@ -141,8 +141,9 @@ void collectActionEvents(const rdcarray<ActionDescription>& actions,
 }
 
 // Scan up to 10000 events and collect unique shaders (up to maxUniqueShaders).
-std::map<ShaderKey, ShaderRecord> collectUniqueShaders(IReplayController* ctrl,
+std::map<ShaderKey, ShaderRecord> collectUniqueShaders(const Session& session,
                                                         int maxUniqueShaders) {
+    auto* ctrl = session.controller();
     const auto& rootActions = ctrl->GetRootActions();
 
     std::vector<uint32_t> eventIds;
@@ -153,7 +154,7 @@ std::map<ShaderKey, ShaderRecord> collectUniqueShaders(IReplayController* ctrl,
     for (uint32_t eid : eventIds) {
         if ((int)shaders.size() >= maxUniqueShaders) break;
 
-        ctrl->SetFrameEvent(eid, true);
+        session.setFrameEvent(eid, false);
 
         for (const char* stageName : kAllStages) {
             ShaderStageInfo si = getShaderStageInfo(ctrl, stageName);
@@ -193,7 +194,7 @@ ShaderReflection getShaderReflection(const Session& session,
     auto* ctrl = session.controller(); // throws NoCaptureOpen if not open
 
     if (eventId)
-        ctrl->SetFrameEvent(*eventId, true);
+        session.setFrameEvent(*eventId, false);
 
     std::string stageName = stageToString(stage);
     ShaderStageInfo si = getShaderStageInfo(ctrl, stageName);
@@ -265,7 +266,7 @@ ShaderDisassembly getShaderDisassembly(const Session& session,
     auto* ctrl = session.controller(); // throws NoCaptureOpen if not open
 
     if (eventId)
-        ctrl->SetFrameEvent(*eventId, true);
+        session.setFrameEvent(*eventId, false);
 
     std::string stageName = stageToString(stage);
     ShaderStageInfo si = getShaderStageInfo(ctrl, stageName);
@@ -292,7 +293,7 @@ ShaderDisassembly getShaderDisassembly(const Session& session,
 std::vector<ShaderUsageInfo> listShaders(const Session& session) {
     auto* ctrl = session.controller(); // throws NoCaptureOpen if not open
 
-    auto shaders = collectUniqueShaders(ctrl, 100);
+    auto shaders = collectUniqueShaders(session, 100);
 
     std::vector<ShaderUsageInfo> result;
     result.reserve(shaders.size());
@@ -333,7 +334,7 @@ std::vector<ShaderSearchMatch> searchShaders(const Session& session,
 
     const std::string lowerPattern = toLower(pattern);
 
-    auto shaders = collectUniqueShaders(ctrl, 100);
+    auto shaders = collectUniqueShaders(session, 100);
 
     rdcarray<rdcstr> targets = ctrl->GetDisassemblyTargets(true);
     if (targets.isEmpty())
@@ -353,7 +354,7 @@ std::vector<ShaderSearchMatch> searchShaders(const Session& session,
         }
 
         // Navigate to a known event where this shader is used.
-        ctrl->SetFrameEvent(rec.firstEventId, true);
+        session.setFrameEvent(rec.firstEventId, false);
         ShaderStageInfo si = getShaderStageInfo(ctrl, rec.stage);
         if (!si.reflection) continue;
 

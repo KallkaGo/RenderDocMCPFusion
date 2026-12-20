@@ -52,6 +52,7 @@ class Config:
     gui_autostart: bool = True
     gui_visible: bool = True
     gui_start_timeout: float = 60.0
+    headless_idle_timeout: float = 300.0
 
     @classmethod
     def from_environment(cls):
@@ -71,4 +72,5 @@ class Config:
             gui_autostart=env_flag("RENDERDOC_FUSION_GUI_AUTOSTART", True),
             gui_visible=env_flag("RENDERDOC_FUSION_GUI_VISIBLE", True),
             gui_start_timeout=gui_start_timeout(),
+            headless_idle_timeout=(lambda v: v if math.isfinite(v) and v > 0 else (_ for _ in ()).throw(ValueError("RENDERDOC_FUSION_HEADLESS_IDLE_TIMEOUT must be a positive finite number")))(float(os.environ.get("RENDERDOC_FUSION_HEADLESS_IDLE_TIMEOUT", "300"))),
         )

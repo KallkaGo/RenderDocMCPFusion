@@ -190,7 +190,7 @@ uint64_t replaceShader(Session& session,
     auto* ctrl = session.controller();
 
     // Navigate to the event to get the original shader
-    ctrl->SetFrameEvent(eventId, true);
+    session.setFrameEvent(eventId, true);
 
     ::ResourceId originalRdc = getShaderResourceIdForStage(ctrl, stage);
     if (originalRdc == ::ResourceId::Null())
@@ -206,6 +206,7 @@ uint64_t replaceShader(Session& session,
     // Track the replacement for cleanup
     ShaderEditState& state = session.shaderEditState();
     state.shaderReplacements[originalId] = shaderId;
+    session.markReplayDirty();
 
     return originalId;
 }
@@ -215,7 +216,7 @@ void restoreShader(Session& session,
                    ShaderStage stage) {
     auto* ctrl = session.controller();
 
-    ctrl->SetFrameEvent(eventId, true);
+    session.setFrameEvent(eventId, true);
 
     ::ResourceId originalRdc = getShaderResourceIdForStage(ctrl, stage);
     if (originalRdc == ::ResourceId::Null())
@@ -233,6 +234,7 @@ void restoreShader(Session& session,
 
     ctrl->RemoveReplacement(originalRdc);
     state.shaderReplacements.erase(it);
+    session.markReplayDirty();
 }
 
 std::pair<int, int> restoreAllShaders(Session& session) {
@@ -254,6 +256,9 @@ std::pair<int, int> restoreAllShaders(Session& session) {
             errors++;
         }
     }
+
+    if (restored > 0)
+        session.markReplayDirty();
 
     return {restored, errors};
 }

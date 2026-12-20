@@ -10,7 +10,7 @@ import threading
 import uuid
 
 from .config import Config
-from .shared_service import ensure_service, update_connector
+from .shared_service import ensure_service, update_connector, record_liveness
 
 
 MAX_LINE = 4 * 1024 * 1024
@@ -263,6 +263,7 @@ class Relay:
         try:
             with self._lease_lock:
                 record = self._record
+            used_cached_record = record is not None
             if record is None:
                 with self._startup_lock:
                     if self._closed.is_set() or cancelled.is_set():
@@ -276,12 +277,21 @@ class Relay:
             except _HubStaleError:
                 if cancelled.is_set() or self._closed.is_set():
                     raise
-                # Discard every keep-alive connection tied to the stale Hub.
                 stale_key = (record.get("port"), record.get("token"))
                 with self._lock:
                     stale_connections = self._pool.pop(stale_key, [])
-                for connection in stale_connections:
-                    connection.close()
+                for connection in stale_connections: connection.close()
+                with self._startup_lock:
+                    record = ensure_service(self.config, client_id=self.client_id)
+                    self._remember_service(record)
+                result = self._forward(message, record, cancelled)
+            except (ConnectionError, OSError, http.client.HTTPException):
+                if not used_cached_record or record_liveness(self.config, record) != "dead":
+                    raise
+                stale_key = (record.get("port"), record.get("token"))
+                with self._lock:
+                    stale_connections = self._pool.pop(stale_key, [])
+                for connection in stale_connections: connection.close()
                 with self._startup_lock:
                     record = ensure_service(self.config, client_id=self.client_id)
                     self._remember_service(record)
@@ -299,7 +309,7 @@ class Relay:
                 print("Fusion connector: " + str(exc), file=sys.stderr)
             return {"jsonrpc": "2.0", "id": request_id, "error": {
                 "code": -32800 if aborted else -32000,
-                "message": "Request cancelled" if aborted else "Shared Hub request failed; see connector stderr",
+                "message": "Request cancelled" if aborted else "Shared Hub connection lost or restarted; retry this request with persistent mode (do not downgrade to on_demand)",
             }}
         finally:
             with self._lock:

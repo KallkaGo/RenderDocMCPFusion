@@ -13,7 +13,33 @@ from .artifacts import Artifacts
 from .errors import BackendTransportError, FusionError, require
 from .gui import GuiBackend
 from .headless import HeadlessBackend
-from .extended_api import PUBLIC_TO_NATIVE, dispatch_extended
+from .extended_api import PARAM_NAMES, PUBLIC_TO_NATIVE, dispatch_extended
+
+
+BATCH_READONLY_TOOLS = frozenset((
+    "list_draws", "get_frame_summary", "get_draw_call_details", "get_pipeline_state",
+    "get_shader_info", "get_bindings", "get_cbuffer_data", "get_textures", "get_buffers",
+    "get_resources", "get_texture_info", "get_texture_data", "get_buffer_contents",
+    "pick_pixel", "get_texture_minmax", "pixel_history", "get_post_vs_data",
+    "get_debug_messages", "get_bound_textures", "analyze_lighting",
+    "find_draws_by_shader", "find_draws_by_resource", "find_draws_by_texture",
+    "debug_vulkan_bindings", "call_backend_tool",
+))
+BATCH_NATIVE_READONLY_TOOLS = frozenset((
+    "list_passes", "list_events", "list_draws", "get_resource_usage", "get_resource_info",
+    "get_log", "get_stats", "get_pass_info", "get_draw_info", "get_pipeline_state",
+    "get_bindings", "get_shader", "list_shaders", "search_shaders", "list_resources",
+    "get_texture_stats", "pixel_history", "pick_pixel", "get_pass_attachments",
+    "get_pass_stats", "get_pass_dependencies", "find_pass_for_event",
+    "find_events", "get_frame_packet", "get_pass_packet", "get_draw_packet",
+    "inspect_pipeline_state", "inspect_shader", "inspect_cbuffer_values",
+    "read_buffer", "get_shader_disasm", "get_shader_source", "get_shader_code",
+    "inspect_texture_usage", "get_textures", "get_buffers", "get_resources",
+    "get_texture_info", "get_texture_data", "get_buffer_contents",
+    "get_texture_minmax", "get_post_vs_data", "get_debug_messages",
+    "get_bound_textures", "analyze_lighting", "find_draws_by_shader",
+    "find_draws_by_resource", "find_draws_by_texture", "debug_vulkan_bindings",
+))
 
 
 def path_identity(path):
@@ -217,6 +243,148 @@ class Router:
         return {"backend": backend, "tools": list(tools.values()), "blocked_tools": sorted(HEADLESS_BLOCKED) if backend == "headless" else [],
             "note": "Native parameters and native result shapes; capture lifetime is managed by Fusion open_capture."}
 
+    def _gui_native_for_batch(self, tool, qa):
+        """Translate a read-only top-level tool to a native GUI bridge call, or None."""
+        reverse_names = {value: key for key, value in PARAM_NAMES.items()}
+        if tool == "list_draws":
+            params = {"q": qa.get("filter", ""), "limit": qa.get("limit", 100)}
+            for key in ("action_types", "eid_min", "eid_max"):
+                if key in qa:
+                    params[key] = qa[key]
+            if "after_event_id" in qa and "eid_min" not in params:
+                params["eid_min"] = qa["after_event_id"] + 1
+            return "find_events", params, None
+        if tool == "get_pipeline_state":
+            require("event_id" in qa, "INVALID_ARGUMENT", "event_id is required")
+            return "inspect_pipeline_state", {"eid": qa["event_id"]}, None
+        if tool == "get_shader_info":
+            require("event_id" in qa, "INVALID_ARGUMENT", "event_id is required")
+            mode = qa.get("mode", "reflect")
+            method = {"reflect": "inspect_shader", "disasm": "get_shader_disasm",
+                      "source": "get_shader_source", "code": "get_shader_code"}.get(mode)
+            require(method is not None, "INVALID_ARGUMENT", "Unknown shader mode")
+            params = {"eid": qa["event_id"], "stage": qa.get("stage", "ps")}
+            if mode != "reflect":
+                params.update({k: qa[k] for k in ("offset", "max_lines") if k in qa})
+                if mode in {"source", "code"} and "file_index" in qa:
+                    params["file_index"] = qa["file_index"]
+            return method, params, None
+        if tool == "get_bindings":
+            require("event_id" in qa, "INVALID_ARGUMENT", "event_id is required")
+            return "get_draw_packet", {"eid": qa["event_id"], "include_shader_code": False}, "bindings"
+        if tool == "get_cbuffer_data":
+            require("event_id" in qa, "INVALID_ARGUMENT", "event_id is required")
+            params = {"eid": qa["event_id"], "stage": qa.get("stage", "ps")}
+            if "slot" in qa:
+                params["slot"] = qa["slot"]
+            return "inspect_cbuffer_values", params, None
+        if tool in PUBLIC_TO_NATIVE and tool not in {"export_drawcall", "export_to_unity"} and not qa.get("output_path"):
+            params = {reverse_names.get(key, key): value for key, value in qa.items()}
+            return PUBLIC_TO_NATIVE[tool], params, None
+        return None
+
+    async def _dispatch_batch(self, selected, backend, args):
+        queries = args.get("queries")
+        require(isinstance(queries, list) and 1 <= len(queries) <= 64, "INVALID_ARGUMENT",
+                "queries must be a list of 1 to 64 read-only items")
+        stop_on_error = bool(args.get("stop_on_error", False))
+        validated = []
+        for idx, query in enumerate(queries):
+            require(isinstance(query, dict), "INVALID_ARGUMENT", f"query[{idx}] must be an object")
+            tool = query.get("tool")
+            qa = dict(query.get("arguments") or {})
+            require(isinstance(tool, str) and tool in BATCH_READONLY_TOOLS and tool != "batch_query",
+                    "INVALID_ARGUMENT", f"batch_query rejects non-readonly or recursive tool: {tool}")
+            if tool == "call_backend_tool":
+                native_name = qa.get("tool_name")
+                require(isinstance(native_name, str) and native_name in BATCH_NATIVE_READONLY_TOOLS,
+                        "INVALID_ARGUMENT", f"batch_query rejects native tool: {native_name}")
+            validated.append((idx, tool, qa))
+
+        # Single-TCP-round-trip fast path on new GUI bridge when all sub-queries map cleanly.
+        if backend == "gui" and getattr(selected, "supports_inline_capture_check", False):
+            mapped = []
+            can_native_batch = True
+            for idx, tool, qa in validated:
+                try:
+                    entry = self._gui_native_for_batch(tool, qa)
+                except FusionError:
+                    can_native_batch = False
+                    break
+                if entry is None:
+                    can_native_batch = False
+                    break
+                mapped.append((idx, tool, entry[0], entry[1], entry[2]))
+            if can_native_batch:
+                try:
+                    native_res = await asyncio.wait_for(
+                        selected.call("batch", {
+                            "calls": [{"method": m, "params": p} for _, _, m, p, _ in mapped],
+                            "stop_on_error": stop_on_error,
+                            "timeout_seconds": float(self.config.timeout),
+                        }),
+                        timeout=float(self.config.timeout) + 1.0,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise FusionError("BATCH_TIMEOUT", f"batch_query exceeded {self.config.timeout:g}s budget") from exc
+                except FusionError as exc:
+                    if isinstance(exc.details, dict) and exc.details.get("code") == "batch_timeout":
+                        raise FusionError("BATCH_TIMEOUT", exc.details.get("msg") or f"batch_query exceeded {self.config.timeout:g}s budget", exc.details) from exc
+                    raise
+                raw_items = (native_res.get("data") or {}).get("items", [])
+                items = []
+                for pos, raw in enumerate(raw_items):
+                    idx, tool, _, _, wrapper = mapped[pos]
+                    sub_res = raw.get("result")
+                    if raw.get("ok"):
+                        data = {"binding_kind": "actual_resources", "result": sub_res} if wrapper == "bindings" else sub_res
+                        items.append({"index": idx, "tool": tool, "ok": True, "data": data})
+                    else:
+                        err = (sub_res or {}).get("err") or {"code": "BACKEND_ERROR", "msg": "Sub-query failed"}
+                        items.append({"index": idx, "tool": tool, "ok": False, "error": {
+                            "code": str(err.get("code", "BACKEND_ERROR")),
+                            "message": str(err.get("msg", err.get("message", "Sub-query failed"))),
+                        }})
+                succeeded = sum(1 for x in items if x["ok"])
+                return {
+                    "items": items, "count": len(items), "succeeded": succeeded,
+                    "failed": len(items) - succeeded,
+                    "stopped_early": bool((native_res.get("data") or {}).get("stopped_early", False)),
+                    "transport": "gui_native_batch",
+                }
+
+        # Sequential in-session execution (Headless or legacy/mixed GUI), zero extra require_session calls.
+        deadline = time.monotonic() + self.config.timeout
+        prev_verified = self._session_verified
+        self._session_verified = True
+        items = []
+        stopped_early = False
+        try:
+            for idx, tool, qa in validated:
+                if time.monotonic() >= deadline:
+                    raise FusionError("BATCH_TIMEOUT", f"batch_query exceeded {self.config.timeout:g}s budget at index {idx}")
+                try:
+                    data = await self.dispatch(tool, qa)
+                    items.append({"index": idx, "tool": tool, "ok": True, "data": data})
+                except BackendTransportError:
+                    raise
+                except FusionError as exc:
+                    if exc.code in {"CAPTURE_CHANGED", "SESSION_LOST"}:
+                        raise
+                    items.append({"index": idx, "tool": tool, "ok": False, "error": {
+                        "code": exc.code, "message": str(exc),
+                    }})
+                    if stop_on_error:
+                        stopped_early = True
+                        break
+        finally:
+            self._session_verified = prev_verified
+        succeeded = sum(1 for x in items if x["ok"])
+        return {
+            "items": items, "count": len(items), "succeeded": succeeded,
+            "failed": len(items) - succeeded, "stopped_early": stopped_early,
+        }
+
     async def dispatch(self, name, args):
         if name == "get_backend_status":
             return self.status()
@@ -240,6 +408,8 @@ class Router:
                 "engine_running": False, "will_reopen_on_query": True}
         selected = await self.require_session(verify_gui_capture=not self._session_verified)
         backend = self.session.backend
+        if name == "batch_query":
+            return await self._dispatch_batch(selected, backend, args)
         eid = args.get("event_id")
         if name in PUBLIC_TO_NATIVE:
             return await dispatch_extended(self, selected, name, args)
@@ -248,7 +418,55 @@ class Router:
         if name == "list_draws":
             limit, offset = args.get("limit", 100), args.get("offset", 0)
             if backend == "gui":
-                return await selected.call("find_events", {"q": args.get("filter", ""), "limit": limit, **({"eid_min": args["after_event_id"] + 1} if args.get("after_event_id") else {})})
+                params = {"q": args.get("filter", ""), "limit": limit}
+                for key in ("action_types", "eid_min", "eid_max"):
+                    if key in args:
+                        params[key] = args[key]
+                if "after_event_id" in args and "eid_min" not in params:
+                    params["eid_min"] = args["after_event_id"] + 1
+                return await selected.call("find_events", params)
+            filtered = any(k in args for k in ("action_types", "eid_min", "eid_max", "after_event_id"))
+            if filtered:
+                native = await selected.call("list_events", {"filter": args.get("filter", "")})
+                rows = native if isinstance(native, list) else (native.get("events", []) if isinstance(native, dict) else [])
+                wanted = set(args.get("action_types") or ["Draw"])
+                def kind(row):
+                    flags = str(row.get("flags", "")).lower()
+                    if "dispatch" in flags:
+                        return "Dispatch"
+                    if "drawcall" in flags or "draw" in flags:
+                        return "Draw"
+                    if "clear" in flags:
+                        return "Clear"
+                    if "copy" in flags or "resolve" in flags:
+                        return "Copy"
+                    if "pushmarker" in flags or "setmarker" in flags or "marker" in flags:
+                        return "Marker"
+                    return "Action"
+                out = []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    eidv = int(row.get("eventId", row.get("eid", 0)) or 0)
+                    if args.get("eid_min") is not None and eidv < args["eid_min"]:
+                        continue
+                    if args.get("eid_max") is not None and eidv > args["eid_max"]:
+                        continue
+                    if args.get("after_event_id") is not None and eidv <= args["after_event_id"]:
+                        continue
+                    k = kind(row)
+                    if "All" not in wanted and k not in wanted:
+                        continue
+                    out.append({**row, "action_type": k})
+                    if len(out) >= limit:
+                        break
+                has_outputs = any("outputs" in r for r in out)
+                return {
+                    "actions": out, "items": out, "count": len(out),
+                    "truncated": len(out) >= limit,
+                    "outputs_available": has_outputs,
+                    "semantics": "headless_list_events_filtered",
+                }
             result = await selected.call("list_draws", {"filter": args.get("filter", ""), "limit": limit})
             return {"result": result, "limit": limit, "truncation": "upstream does not report total; a full page may have more results", "known_issue": "v0.3.0 draw names/drawIndex can be empty/zero; eventId is authoritative"}
         if name == "get_pipeline_state":

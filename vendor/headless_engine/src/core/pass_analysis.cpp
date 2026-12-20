@@ -242,6 +242,8 @@ int findPassIndex(const std::vector<PassRange>& passes, uint32_t eventId) {
 // ---------------------------------------------------------------------------
 
 std::vector<PassRange> enumeratePassRanges(const Session& session) {
+    if (session.m_passRangesLoaded)
+        return session.m_passRanges;
     auto* ctrl = session.controller();
     const auto& rootActions = ctrl->GetRootActions();
     const SDFile& sf = ctrl->GetStructuredFile();
@@ -278,7 +280,9 @@ std::vector<PassRange> enumeratePassRanges(const Session& session) {
               [](const FlatEvent& a, const FlatEvent& b) { return a.eventId < b.eventId; });
 
     if (markerPasses.empty()) {
-        return buildSyntheticRanges(allEvents);
+        session.m_passRanges = buildSyntheticRanges(allEvents);
+        session.m_passRangesLoaded = true;
+        return session.m_passRanges;
     }
 
     // Step 3: Hybrid merge — marker passes + synthetic ranges for gaps.
@@ -306,7 +310,9 @@ std::vector<PassRange> enumeratePassRanges(const Session& session) {
                   return a.beginEventId < b.beginEventId;
               });
 
-    return result;
+    session.m_passRanges = std::move(result);
+    session.m_passRangesLoaded = true;
+    return session.m_passRanges;
 }
 
 // ---------------------------------------------------------------------------
@@ -337,7 +343,7 @@ PassAttachments getPassAttachments(const Session& session, uint32_t eventId) {
                         "Pass '" + found->name + "' has no draw/dispatch events.");
 
     // Navigate to the first actual draw (not the marker) to read pipeline state.
-    ctrl->SetFrameEvent(found->firstDrawEventId, true);
+    session.setFrameEvent(found->firstDrawEventId, false);
     auto pipeState = getPipelineState(session);
 
     PassAttachments pa;
@@ -395,7 +401,7 @@ std::vector<PassStatistics> getPassStatistics(const Session& session) {
             result.push_back(std::move(ps));
             continue;
         }
-        ctrl->SetFrameEvent(pr.firstDrawEventId, true);
+        session.setFrameEvent(pr.firstDrawEventId, false);
         auto pipeState = getPipelineState(session);
 
         if (!pipeState.renderTargets.empty()) {
