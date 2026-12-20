@@ -495,14 +495,47 @@ class Router:
             require(backend == "gui", "UNSUPPORTED_OPERATION", "The bundled headless v0.3.0 cannot read constant values; explicitly reopen with backend='gui'")
             return await selected.call("inspect_cbuffer_values", {"eid": eid, "stage": args.get("stage", "ps"), **({"slot": args["slot"]} if "slot" in args else {})})
         if name == "export_buffer":
-            require(backend == "gui", "UNSUPPORTED_OPERATION", "Buffer export requires GUI; headless native export writes beside the source capture and is disabled")
             path = self.export_path("buffer", ".bin", args.get("output_path"))
-            return await selected.call("export_buffer", {"eid": eid, "rid": args["resource_id"], "dest": str(path), "offset": args.get("offset", 0), "length": args.get("length", 0), "overwrite": False})
+            if backend == "gui":
+                return await selected.call("export_buffer", {"eid": eid, "rid": args["resource_id"], "dest": str(path), "offset": args.get("offset", 0), "length": args.get("length", 0), "overwrite": False})
+            require(self._headless_supports_prop(selected, "export_buffer", "outputPath"),
+                    "UNSUPPORTED_OPERATION", "This headless engine does not support explicit-destination buffer export; reopen with backend='gui'")
+            result = await selected.call("export_buffer", {
+                "eventId": eid,
+                "resourceId": self._headless_rid(args["resource_id"]),
+                "offset": args.get("offset", 0),
+                "size": args.get("length", 0),
+                "outputPath": str(path),
+            })
+            require(path.is_file(), "EXPORT_FAILED", "In-process headless buffer export did not create the output file")
+            return {
+                "path": str(path),
+                "byte_count": path.stat().st_size,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "transport": "headless_in_process",
+                "result": result,
+            }
         if name == "export_texture":
-            require(backend == "gui", "UNSUPPORTED_OPERATION", "Texture export requires GUI; use export_render_target for headless render targets")
             fmt = args.get("format", "PNG")
             path = self.export_path("texture", "." + fmt.lower(), args.get("output_path"))
-            return await selected.call("debug_save_texture", {"eid": eid, "rid": args["resource_id"], "dest": str(path), "format": fmt, "overwrite": False})
+            if backend == "gui":
+                return await selected.call("debug_save_texture", {"eid": eid, "rid": args["resource_id"], "dest": str(path), "format": fmt, "overwrite": False})
+            require(self._headless_supports_prop(selected, "export_texture", "outputPath"),
+                    "UNSUPPORTED_OPERATION", "This headless engine does not support explicit-destination texture export; use export_render_target or reopen with backend='gui'")
+            result = await selected.call("export_texture", {
+                "eventId": eid,
+                "resourceId": self._headless_rid(args["resource_id"]),
+                "format": fmt,
+                "outputPath": str(path),
+            })
+            require(path.is_file(), "EXPORT_FAILED", "In-process headless texture export did not create the output file")
+            return {
+                "path": str(path),
+                "byte_count": path.stat().st_size,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "transport": "headless_in_process",
+                "result": result,
+            }
         if name == "export_mesh":
             if backend == "gui":
                 path = self.export_path("postvs", "", args.get("output_path"), directory=True)
@@ -512,7 +545,7 @@ class Router:
             return {"result": result, "semantics": "post-transform xyz/triangles only; no UV, normal, skeleton or original model coordinates"}
         if name == "export_render_target":
             require(backend == "headless", "UNSUPPORTED_OPERATION", "GUI: use get_bindings then export_texture with the desired output resource ID")
-            return await self.export_render_target(eid, args.get("target", 0), args.get("output_path"))
+            return await self.export_render_target(selected, eid, args.get("target", 0), args.get("output_path"))
         if name == "call_backend_tool":
             native, params = args["tool_name"], dict(args.get("arguments", {}))
             catalog = (await self.raw_tools())["tools"]
@@ -540,10 +573,41 @@ class Router:
             return await selected.call(native, params)
         raise FusionError("UNKNOWN_TOOL", name)
 
-    async def export_render_target(self, event_id, target, output_path):
-        require(self.config.cli_path.is_file(), "BACKEND_UNAVAILABLE", "Headless CLI not found")
+    @staticmethod
+    def _headless_supports_prop(selected, tool_name, prop_name):
+        tool = (getattr(selected, "tools", None) or {}).get(tool_name) or {}
+        props = (tool.get("inputSchema") or {}).get("properties") or {}
+        return prop_name in props
+
+    @staticmethod
+    def _headless_rid(rid):
+        text = str(rid)
+        return text if text.startswith("ResourceId::") else "ResourceId::" + text
+
+    async def export_render_target(self, selected, event_id, target, output_path):
         directory = self.export_path("rt", "", output_path, directory=True)
         directory.mkdir()
+        if self._headless_supports_prop(selected, "export_render_target", "outputDir"):
+            try:
+                await selected.call("export_render_target", {
+                    "eventId": event_id,
+                    "index": target,
+                    "outputDir": str(directory),
+                })
+            except BaseException:
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+                raise
+            files = [file for file in directory.iterdir() if file.is_file()]
+            require(bool(files), "EXPORT_FAILED", "In-process headless export reported success without creating a file")
+            return {
+                "files": [{"path": str(file), "byte_count": file.stat().st_size, "sha256": hashlib.sha256(file.read_bytes()).hexdigest()} for file in files],
+                "transport": "headless_in_process",
+                "note": "Exported in-process using the active headless replay session without reopening the capture.",
+            }
+        require(self.config.cli_path.is_file(), "BACKEND_UNAVAILABLE", "Headless CLI not found")
         process = await asyncio.create_subprocess_exec(str(self.config.cli_path), self.session.path,
             "export-rt", str(target), "-o", str(directory), "-e", str(event_id),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(self.config.cli_path.parent))
@@ -558,6 +622,7 @@ class Router:
         files = [file for file in directory.iterdir() if file.is_file()]
         require(bool(files), "EXPORT_FAILED", "CLI reported success without creating a file")
         return {"files": [{"path": str(file), "byte_count": file.stat().st_size, "sha256": hashlib.sha256(file.read_bytes()).hexdigest()} for file in files],
+            "transport": "headless_cli_fallback",
             "note": "CLI reopens the capture; timing includes replay startup. Byte counts were read from actual files."}
 
     async def release_headless_after_call(self):

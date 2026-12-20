@@ -4,6 +4,8 @@
 
 #include <renderdoc_replay.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +17,29 @@ namespace fs = std::filesystem;
 namespace renderdoc::core {
 
 namespace {
+
+fs::path toFsPath(const std::string& utf8) {
+    return fs::u8path(utf8);
+}
+
+std::string fsPathToUtf8(const fs::path& p) {
+    return p.u8string();
+}
+
+FileType parseFileType(const std::string& format, std::string& extOut) {
+    std::string upper = format;
+    std::transform(upper.begin(), upper.end(), upper.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (upper.empty() || upper == "PNG") { extOut = ".png"; return FileType::PNG; }
+    if (upper == "DDS")                  { extOut = ".dds"; return FileType::DDS; }
+    if (upper == "HDR")                  { extOut = ".hdr"; return FileType::HDR; }
+    if (upper == "EXR")                  { extOut = ".exr"; return FileType::EXR; }
+    if (upper == "JPG" || upper == "JPEG") { extOut = ".jpg"; return FileType::JPG; }
+    if (upper == "BMP")                  { extOut = ".bmp"; return FileType::BMP; }
+    if (upper == "TGA")                  { extOut = ".tga"; return FileType::TGA; }
+    throw CoreError(CoreError::Code::ExportFailed,
+                    "Unsupported texture export format: " + format);
+}
 
 // Convert our uint64_t ResourceId alias back to the RenderDoc ::ResourceId struct.
 ::ResourceId toRdcResourceId(core::ResourceId id) {
@@ -51,7 +76,8 @@ std::string sanitizeForFilename(const std::string& s) {
 
 ExportResult exportRenderTarget(const Session& session,
                                 int rtIndex,
-                                const std::string& outputDir)
+                                const std::string& outputDir,
+                                const std::string& outputPathOverride)
 {
     auto* ctrl = session.controller();
     if (!ctrl)
@@ -91,10 +117,19 @@ ExportResult exportRenderTarget(const Session& session,
                         " for event " + std::to_string(eventId));
 
     // Build output path.
-    fs::create_directories(outputDir);
-    std::ostringstream filename;
-    filename << "rt_" << eventId << "_" << rtIndex << ".png";
-    std::string outputPath = (fs::path(outputDir) / filename.str()).string();
+    fs::path outFsPath;
+    if (!outputPathOverride.empty()) {
+        outFsPath = toFsPath(outputPathOverride);
+        if (outFsPath.has_parent_path())
+            fs::create_directories(outFsPath.parent_path());
+    } else {
+        fs::path dirFs = toFsPath(outputDir);
+        fs::create_directories(dirFs);
+        std::ostringstream filename;
+        filename << "rt_" << eventId << "_" << rtIndex << ".png";
+        outFsPath = dirFs / filename.str();
+    }
+    std::string outputPath = fsPathToUtf8(outFsPath);
 
     // Save as PNG.
     TextureSave saveData = {};
@@ -107,24 +142,28 @@ ExportResult exportRenderTarget(const Session& session,
         throw CoreError(CoreError::Code::ExportFailed,
                         "Failed to save render target: " + std::string(res.Message().c_str()));
 
-    // Retrieve texture dimensions.
-    const auto& textures = ctrl->GetTextures();
+    // Retrieve texture dimensions via O(1) cache.
+    const core::ResourceId rawId = fromRdcResourceId(rtResourceId);
     uint32_t width = 0, height = 0;
-    for (const auto& tex : textures) {
-        if (tex.resourceId == rtResourceId) {
-            width  = tex.width;
-            height = tex.height;
-            break;
-        }
+    const auto& texMap = session.texturesById();
+    auto it = texMap.find(rawId);
+    if (it != texMap.end()) {
+        width  = it->second.width;
+        height = it->second.height;
     }
+
+    std::error_code ec;
+    uint64_t byteSize = static_cast<uint64_t>(fs::file_size(outFsPath, ec));
+    if (ec) byteSize = 0;
 
     ExportResult result;
     result.outputPath  = outputPath;
+    result.byteSize    = byteSize;
     result.eventId     = eventId;
     result.rtIndex     = rtIndex;
     result.width       = width;
     result.height      = height;
-    result.resourceId  = fromRdcResourceId(rtResourceId);
+    result.resourceId  = rawId;
     return result;
 }
 
@@ -134,26 +173,38 @@ ExportResult exportTexture(const Session& session,
                            ResourceId id,
                            const std::string& outputDir,
                            uint32_t mip,
-                           uint32_t layer)
+                           uint32_t layer,
+                           const std::string& format,
+                           const std::string& outputPathOverride)
 {
     auto* ctrl = session.controller();
     if (!ctrl)
         throw CoreError(CoreError::Code::NoCaptureOpen,
                         "No capture is open. Call open_capture first.");
 
+    std::string ext;
+    FileType fileType = parseFileType(format, ext);
     ::ResourceId rdcId = toRdcResourceId(id);
 
-    // Build a safe filename from the resource ID.
-    std::string idStr = "ResourceId__" + std::to_string(id);
-    fs::create_directories(outputDir);
-    std::string filename = "tex_" + idStr + "_mip" + std::to_string(mip) + ".png";
-    std::string outputPath = (fs::path(outputDir) / filename).string();
+    fs::path outFsPath;
+    if (!outputPathOverride.empty()) {
+        outFsPath = toFsPath(outputPathOverride);
+        if (outFsPath.has_parent_path())
+            fs::create_directories(outFsPath.parent_path());
+    } else {
+        std::string idStr = "ResourceId__" + std::to_string(id);
+        fs::path dirFs = toFsPath(outputDir);
+        fs::create_directories(dirFs);
+        std::string filename = "tex_" + idStr + "_mip" + std::to_string(mip) + ext;
+        outFsPath = dirFs / filename;
+    }
+    std::string outputPath = fsPathToUtf8(outFsPath);
 
     TextureSave saveData = {};
     saveData.resourceId          = rdcId;
     saveData.mip                 = static_cast<int32_t>(mip);
     saveData.slice.sliceIndex    = static_cast<int32_t>(layer);
-    saveData.destType            = FileType::PNG;
+    saveData.destType            = fileType;
     saveData.alpha               = AlphaMapping::Preserve;
 
     ResultDetails res = ctrl->SaveTexture(saveData, rdcstr(outputPath.c_str()));
@@ -161,8 +212,23 @@ ExportResult exportTexture(const Session& session,
         throw CoreError(CoreError::Code::ExportFailed,
                         "Failed to save texture: " + std::string(res.Message().c_str()));
 
+    uint32_t width = 0, height = 0;
+    const auto& texMap = session.texturesById();
+    auto it = texMap.find(id);
+    if (it != texMap.end()) {
+        width  = it->second.width;
+        height = it->second.height;
+    }
+
+    std::error_code ec;
+    uint64_t byteSize = static_cast<uint64_t>(fs::file_size(outFsPath, ec));
+    if (ec) byteSize = 0;
+
     ExportResult result;
     result.outputPath = outputPath;
+    result.byteSize   = byteSize;
+    result.width      = width;
+    result.height     = height;
     result.resourceId = id;
     result.mip        = mip;
     result.layer      = layer;
@@ -175,7 +241,8 @@ ExportResult exportBuffer(const Session& session,
                           ResourceId id,
                           const std::string& outputDir,
                           uint64_t offset,
-                          uint64_t size)
+                          uint64_t size,
+                          const std::string& outputPathOverride)
 {
     auto* ctrl = session.controller();
     if (!ctrl)
@@ -185,12 +252,20 @@ ExportResult exportBuffer(const Session& session,
     ::ResourceId rdcId = toRdcResourceId(id);
     rdcarray<byte> data = ctrl->GetBufferData(rdcId, offset, size);
 
-    // Build a safe filename from the resource ID.
-    std::string idStr = "ResourceId__" + std::to_string(id);
-    fs::create_directories(outputDir);
-    std::string outputPath = (fs::path(outputDir) / ("buf_" + idStr + ".bin")).string();
+    fs::path outFsPath;
+    if (!outputPathOverride.empty()) {
+        outFsPath = toFsPath(outputPathOverride);
+        if (outFsPath.has_parent_path())
+            fs::create_directories(outFsPath.parent_path());
+    } else {
+        std::string idStr = "ResourceId__" + std::to_string(id);
+        fs::path dirFs = toFsPath(outputDir);
+        fs::create_directories(dirFs);
+        outFsPath = dirFs / ("buf_" + idStr + ".bin");
+    }
+    std::string outputPath = fsPathToUtf8(outFsPath);
 
-    std::ofstream ofs(outputPath, std::ios::binary);
+    std::ofstream ofs(outFsPath, std::ios::binary);
     if (!ofs)
         throw CoreError(CoreError::Code::ExportFailed,
                         "Failed to open output file: " + outputPath);
