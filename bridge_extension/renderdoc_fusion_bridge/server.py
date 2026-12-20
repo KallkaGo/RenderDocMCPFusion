@@ -8,10 +8,17 @@ import threading
 import time
 import traceback
 import uuid
-import socket
-import struct
-import secrets
-import hmac
+
+try:
+    import hmac
+    import secrets
+    import socket
+    import struct
+except ImportError:  # pragma: no cover - stripped embedded Python without _socket
+    hmac = None
+    secrets = None
+    socket = None
+    struct = None
 
 try:
     from PySide2.QtCore import QObject, QTimer
@@ -90,25 +97,47 @@ class BridgeServer(QObject):
         self._identity_ready = False
         self._cleanup_instance_files()
         self._cleanup_stale_instances()
-        self._tcp_token = secrets.token_hex(32)
-        self._tcp_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            try: self._tcp_server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            except OSError: pass
-        else:
-            self._tcp_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._tcp_server.bind(("127.0.0.1", 0)); self._tcp_server.listen(8)
-        self._tcp_server.settimeout(0.25); self._tcp_port = self._tcp_server.getsockname()[1]
-        self._tcp_thread = threading.Thread(target=self._tcp_main, name="renderdoc_mcp_tcp", daemon=True)
-        self._tcp_thread.start()
+        self._tcp_server = None
+        self._tcp_thread = None
+        self._tcp_token = None
+        self._tcp_port = None
+        if socket is not None and struct is not None and hmac is not None:
+            server = None
+            try:
+                self._tcp_token = secrets.token_hex(32) if secrets is not None else os.urandom(32).hex()
+                server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    try:
+                        server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    except OSError:
+                        pass
+                else:
+                    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                server.bind(("127.0.0.1", 0))
+                server.listen(8)
+                server.settimeout(0.25)
+                self._tcp_server = server
+                self._tcp_port = server.getsockname()[1]
+                self._tcp_thread = threading.Thread(target=self._tcp_main, name="renderdoc_mcp_tcp", daemon=True)
+                self._tcp_thread.start()
+            except OSError:
+                if server is not None:
+                    try:
+                        server.close()
+                    except OSError:
+                        pass
+                self._tcp_server = None
+                self._tcp_port = None
+                self._tcp_token = None
         self._write_liveness(force=True)
         self._heartbeat_thread = threading.Thread(target=self._heartbeat_main,
                                                   name="renderdoc_mcp_heartbeat", daemon=True)
         self._heartbeat_thread.start()
+        poll_ms = 100 if self._tcp_server is not None else 15
         if QTimer is not None:
             self._timer = QTimer(self)
             self._timer.timeout.connect(self._poll)
-            self._timer.start(100)
+            self._timer.start(poll_ms)
         else:
             self._thread = threading.Thread(target=self._thread_main, name="renderdoc_mcp_bridge", daemon=True)
             self._thread.start()
@@ -136,9 +165,10 @@ class BridgeServer(QObject):
         self._cleanup_instance_dir()
 
     def _thread_main(self):
+        interval = 0.1 if self._tcp_server is not None else 0.015
         while not self._stop_event.is_set():
             self._poll()
-            self._stop_event.wait(0.1)
+            self._stop_event.wait(interval)
 
     def _tcp_main(self):
         while not self._stop_event.is_set() and self._tcp_server is not None:
@@ -287,13 +317,13 @@ class BridgeServer(QObject):
             "pid": os.getpid(),
             "started_at": self.started_at,
             "updated_at": time.time(),
+            "inline_capture_check": True,
         }
         describe = getattr(self.handler, "describe_instance", None)
         if callable(describe):
             details = describe() or {}
             info.update(details)
         if getattr(self, "_tcp_port", None) and getattr(self, "_tcp_token", None):
-            info["inline_capture_check"] = True
             info["transport"] = {"protocol": 2, "kind": "tcp", "host": "127.0.0.1", "port": self._tcp_port, "token": self._tcp_token}
         return info
 
@@ -337,8 +367,8 @@ class BridgeServer(QObject):
             os.remove(request_file)
 
             try:
-                    with self._dispatch_lock:
-                        response = self.handler.handle(request)
+                with self._dispatch_lock:
+                    response = self.handler.handle(request)
             except Exception as exc:  # pragma: no cover - runtime safety
                 traceback.print_exc()
                 response = {
