@@ -236,7 +236,7 @@ class BufferServiceMixin:
 
         def collect(controller):
             if eid is not None:
-                controller.SetFrameEvent(int(eid), True)
+                self._set_frame_event(controller, int(eid), force=False)
 
             resolved = self._resolve_buffer_rid(controller, rid)
             if resolved is None:
@@ -268,7 +268,7 @@ class BufferServiceMixin:
                 "truncated": read_length > len(raw) or bool(decoded.get("truncated")),
             }
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
 
         return {
             "ok": result["data"] is not None,

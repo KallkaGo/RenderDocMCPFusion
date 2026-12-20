@@ -47,6 +47,7 @@ class Router:
         # A client may initialize this server without ever opening a capture.
         self._idle_since = time.monotonic()
         self._headless_idle_start_count = 0
+        self._session_verified = False
         self._caps = json.loads((config.root / "runtime/headless/capabilities.json").read_text(encoding="utf-8-sig"))
 
     def capabilities(self, backend):
@@ -156,7 +157,7 @@ class Router:
         self.session = CaptureSession(uuid.uuid4().hex, backend, selected.epoch, str(path), stat.st_size, stat.st_mtime_ns)
         return {"session": vars(self.session), "capabilities": self.capabilities(backend), "result": result}
 
-    async def require_session(self, *, reopen_headless=True):
+    async def require_session(self, *, reopen_headless=True, verify_gui_capture=True):
         require(self.session is not None, "NO_CAPTURE", "Open a capture first")
         session = self.session
         selected = self.backends[session.backend]
@@ -183,7 +184,7 @@ class Router:
         if not selected.alive or selected.epoch != session.epoch:
             self.session = None
             raise FusionError("SESSION_LOST", "Backend session changed; open the capture again")
-        if session.backend == "gui":
+        if session.backend == "gui" and verify_gui_capture:
             status = await selected.call("get_capture_status", {})
             body = status["data"]
             if not body.get("loaded") or path_identity(body.get("path", "")) != path_identity(session.path):
@@ -237,7 +238,7 @@ class Router:
                 raise FusionError("CAPTURE_CHANGED", "The capture file changed on disk; open it again")
             return {"loaded": False, "session": vars(session), "replay_state": "idle",
                 "engine_running": False, "will_reopen_on_query": True}
-        selected = await self.require_session()
+        selected = await self.require_session(verify_gui_capture=not self._session_verified)
         backend = self.session.backend
         eid = args.get("event_id")
         if name in PUBLIC_TO_NATIVE:
@@ -267,7 +268,10 @@ class Router:
             require(not any(key in args for key in ("offset", "max_lines", "file_index")), "UNSUPPORTED_OPERATION", "Headless shader queries do not support text pagination or source selection")
             return await selected.call("get_shader", {"eventId": eid, "stage": args.get("stage", "ps"), "mode": args.get("mode", "reflect")})
         if name == "get_bindings":
-            result = await selected.call("get_draw_packet" if backend == "gui" else name, {"eid" if backend == "gui" else "eventId": eid})
+            params = {"eid" if backend == "gui" else "eventId": eid}
+            if backend == "gui":
+                params["include_shader_code"] = False
+            result = await selected.call("get_draw_packet" if backend == "gui" else name, params)
             return {"binding_kind": "actual_resources" if backend == "gui" else "declarations_only", "result": result}
         if name == "get_cbuffer_data":
             require(backend == "gui", "UNSUPPORTED_OPERATION", "The bundled headless v0.3.0 cannot read constant values; explicitly reopen with backend='gui'")
@@ -354,12 +358,24 @@ class Router:
             selected.suspended = True
             session.epoch = selected.epoch
 
-    async def execute(self, name, arguments):
+    async def execute(self, name, arguments, *, session_verified=False):
         async with self.lock:
+            started = time.perf_counter()
             try:
+                if name != "open_capture" and self.session and self.session.backend == "gui":
+                    self.backends["gui"]._expected_capture_path = self.session.path
+                else:
+                    self.backends["gui"]._expected_capture_path = None
+                self._session_verified = session_verified
                 value = await self.dispatch(name, arguments)
                 await self.release_headless_after_call()
+                bound_started = time.perf_counter()
                 bounded, meta = self.artifacts.bound_result(value)
+                if os.environ.get("RENDERDOC_FUSION_PROFILE") == "1":
+                    now = time.perf_counter()
+                    bound_ms = (now - bound_started) * 1000
+                    total = (now - started) * 1000
+                    meta["timings_ms"] = {"dispatch_ms": total - bound_ms, "bound_ms": bound_ms, "total_ms": total}
                 if self.session and self.session.backend == "headless":
                     meta["headless_runtime"] = {"mode": "on_demand" if self.backends["headless"].on_demand else "persistent",
                         "state": "running" if self.backends["headless"].alive else "idle",
@@ -379,6 +395,8 @@ class Router:
                 await asyncio.shield(self.backends["headless"].close())
                 raise
             finally:
+                self._session_verified = False
+                self.backends["gui"]._expected_capture_path = None
                 # Arm a fresh idle period after a backend is released or lost;
                 # status/catalog calls alone never extend an existing deadline.
                 self.idle_remaining()

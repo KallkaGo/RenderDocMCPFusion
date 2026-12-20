@@ -10,6 +10,10 @@ from .base import BridgeService
 
 
 class CaptureStatusService(BridgeService):
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self._latest_cache = {}
+        self._source_cache = {}
     def _invoke_on_ui_thread(self, callback, timeout):
         # LoadCapture/CloseCapture manage Qt widgets and must not run on the
         # fallback Python bridge worker when PySide2 is unavailable.
@@ -36,7 +40,7 @@ class CaptureStatusService(BridgeService):
         directory = params.get("directory") or params.get("root")
 
         if not self.ctx.IsCaptureLoaded():
-            latest = self._latest_capture(directory) if directory else None
+            latest = self._latest_capture(directory, recursive=False, use_cache=True) if directory else None
             return {
                 "ok": True,
                 "mode": "summary",
@@ -54,7 +58,7 @@ class CaptureStatusService(BridgeService):
         path = self.ctx.GetCaptureFilename()
         status_dir = directory or os.path.dirname(path)
         stat = self._capture_stat(path)
-        latest = self._latest_capture(status_dir) if status_dir else None
+        latest = self._latest_capture(status_dir, recursive=False, use_cache=True) if status_dir else None
         freshness = self._freshness(path, stat, latest)
 
         return {
@@ -213,10 +217,19 @@ class CaptureStatusService(BridgeService):
 
         return self._error("timeout", "Timed out waiting for a newer capture")
 
-    def _latest_capture(self, directory, recursive=True):
+    def _latest_capture(self, directory, recursive=True, use_cache=False):
         root = os.path.abspath(str(directory))
         if not os.path.isdir(root):
             return None
+        cache_key = None
+        if use_cache:
+            try:
+                cache_key = (root, os.stat(root).st_mtime_ns, bool(recursive))
+            except OSError:
+                return None
+            cached = self._latest_cache.get(cache_key)
+            if cached is not None and (time.monotonic() - cached[0]) < 2.0:
+                return cached[1]
 
         latest = None
         walker = os.walk(root) if recursive else [(root, [], os.listdir(root))]
@@ -237,6 +250,8 @@ class CaptureStatusService(BridgeService):
                 }
                 if latest is None or (item["mtime_ts"], item["name"]) > (latest["mtime_ts"], latest["name"]):
                     latest = item
+        if use_cache and cache_key is not None:
+            self._latest_cache = {cache_key: (time.monotonic(), latest)}
         return latest
 
     @staticmethod
@@ -259,6 +274,14 @@ class CaptureStatusService(BridgeService):
         return {"is_latest": is_latest, "stale": stale}
 
     def _infer_capture_source_type(self):
+        try:
+            path = self.ctx.GetCaptureFilename()
+            st = os.stat(path)
+            key = (path, st.st_size, st.st_mtime_ns)
+            if key in self._source_cache:
+                return self._source_cache[key]
+        except OSError:
+            key = None
         names = []
 
         def visit(actions):
@@ -308,7 +331,10 @@ class CaptureStatusService(BridgeService):
             source = "game"
             confidence = "low"
 
-        return {"type": source, "confidence": confidence, "signals": signals[:16]}
+        result = {"type": source, "confidence": confidence, "signals": signals[:16]}
+        if key is not None:
+            self._source_cache = {key: result}
+        return result
 
     @staticmethod
     def _same_path(left, right):

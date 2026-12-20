@@ -9,6 +9,9 @@ from pathlib import Path
 import tempfile
 import time
 import uuid
+import socket
+import struct
+import threading
 from typing import Any
 
 
@@ -17,6 +20,9 @@ HEARTBEAT_STALE_SECONDS = 2.0
 
 class LiveBridgeError(RuntimeError):
     """Raised when the live qrenderdoc bridge cannot be reached."""
+
+class _TcpTransportError(LiveBridgeError):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +49,10 @@ class LiveBridgeClient:
         self.requests_dir = self.ipc_dir / "requests"
         self.responses_dir = self.ipc_dir / "responses"
         self.heartbeat_file = self.ipc_dir / "heartbeat"
+        self._tcp = {}
+        self._tcp_lock = threading.Lock()
+        self._instance_cache: dict[str, LiveBridgeInstance] = {}
+        self._instance_lock = threading.Lock()
 
     @property
     def instances_dir(self) -> Path:
@@ -138,8 +148,22 @@ class LiveBridgeClient:
         bridge_id: str | None = None,
         window_id: str | None = None,
         process_exited=None,
+        expected_capture_path=None,
     ) -> Any:
-        instance = self._select_instance(window_id or bridge_id)
+        requested = window_id or bridge_id or self.bridge_id
+        with self._instance_lock:
+            instance = self._instance_cache.get(requested) if requested else None
+        if instance is not None and process_exited is not None:
+            try:
+                if process_exited():
+                    with self._instance_lock: self._instance_cache.pop(requested, None)
+                    raise LiveBridgeError("The selected qrenderdoc process exited")
+            except OSError:
+                pass
+        if instance is None:
+            instance = self._select_instance(requested)
+            with self._instance_lock:
+                self._instance_cache[requested or instance.bridge_id] = instance
 
         request_id = str(uuid.uuid4())
         request_file = self._request_file(request_id, instance)
@@ -150,6 +174,32 @@ class LiveBridgeClient:
             "method": method,
             "params": params or {},
         }
+        if expected_capture_path is not None:
+            payload["expected_capture_path"] = expected_capture_path
+
+        transport = instance.info.get("transport")
+        if isinstance(transport, dict):
+            try:
+                host, port, token = transport.get("host"), int(transport.get("port")), transport.get("token")
+                if host != "127.0.0.1" or not 1 <= port <= 65535 or not isinstance(token, str) or not token:
+                    raise ValueError("invalid transport")
+                return self._call_tcp(instance, payload, host, port, token, process_exited)
+            except _TcpTransportError:
+                self._drop_tcp(instance)
+                with self._instance_lock:
+                    self._instance_cache.pop(requested or instance.bridge_id, None)
+                instance = self._select_instance(requested)
+                with self._instance_lock:
+                    self._instance_cache[requested or instance.bridge_id] = instance
+                transport = instance.info.get("transport")
+                if isinstance(transport, dict):
+                    host, port, token = transport.get("host"), int(transport.get("port")), transport.get("token")
+                    if host != "127.0.0.1" or not 1 <= int(port) <= 65535 or not isinstance(token, str) or not token:
+                        raise LiveBridgeError("invalid transport")
+                    try:
+                        return self._call_tcp(instance, payload, host, int(port), token, process_exited)
+                    except _TcpTransportError as exc:
+                        raise LiveBridgeError(str(exc)) from exc
 
         self._safe_remove(response_file)
         self._write_json_atomic(request_file, payload)
@@ -171,10 +221,82 @@ class LiveBridgeClient:
                     err = raw["error"]
                     raise LiveBridgeError("{}: {}".format(err.get("code"), err.get("message")))
                 return raw.get("result")
-            time.sleep(0.1)
+            time.sleep(0.005 if time.time()-start < .05 else .01 if time.time()-start < .2 else .025 if time.time()-start < 1 else .05)
 
         self._safe_remove(request_file)
         raise LiveBridgeError("Timed out waiting for live bridge response")
+
+    def _call_tcp(self, instance, payload, host, port, token, process_exited=None):
+        key = (instance.bridge_id, host, port, token)
+        with self._tcp_lock:
+            sock = self._tcp.get(key)
+            if sock is None:
+                try: sock = socket.create_connection((host, port), timeout=self.timeout)
+                except (OSError, TimeoutError) as exc: raise _TcpTransportError(str(exc)) from exc
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1); sock.settimeout(0.5)
+                self._tcp[key] = sock
+            body = dict(payload); body["token"] = token
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            try:
+                sock.sendall(struct.pack("!I", len(raw)) + raw)
+                head = self._recv_exact(sock, 4, instance, self.timeout, process_exited)
+            except (OSError, TimeoutError, ConnectionError) as exc:
+                raise _TcpTransportError(str(exc)) from exc
+            size = struct.unpack("!I", head)[0]
+            if size > 64 * 1024 * 1024: raise LiveBridgeError("Invalid bridge response")
+            try: result = json.loads(self._recv_exact(sock, size, instance, self.timeout, process_exited).decode("utf-8"))
+            except (OSError, TimeoutError, ConnectionError, json.JSONDecodeError) as exc:
+                raise _TcpTransportError(str(exc)) from exc
+        if "error" in result:
+            err = result["error"]; raise LiveBridgeError("{}: {}".format(err.get("code"), err.get("message")))
+        return result.get("result")
+
+    @staticmethod
+    def _recv_exact(sock, size, instance=None, timeout=60, process_exited=None):
+        data = bytearray()
+        started = time.time()
+        while len(data) < size:
+            if process_exited is not None and process_exited():
+                raise LiveBridgeError("The selected qrenderdoc process exited")
+            if time.time() - started >= timeout: raise TimeoutError("bridge response timeout")
+            try: chunk = sock.recv(size-len(data))
+            except socket.timeout:
+                continue
+            if not chunk: raise ConnectionError("bridge disconnected")
+            data.extend(chunk)
+        return bytes(data)
+
+    def _drop_tcp(self, instance):
+        with self._tcp_lock:
+            for key in list(self._tcp):
+                if key[0] == instance.bridge_id:
+                    try: self._tcp[key].close()
+                    except OSError: pass
+                    del self._tcp[key]
+
+    def supports_inline_capture_check(self, bridge_id=None, window_id=None):
+        try:
+            requested = window_id or bridge_id or self.bridge_id
+            with self._instance_lock: instance = self._instance_cache.get(requested)
+            if instance is None:
+                instance = self._select_instance(requested)
+                with self._instance_lock: self._instance_cache[requested or instance.bridge_id] = instance
+            info = instance.info
+            return bool(info.get("inline_capture_check") or (info.get("transport") or {}).get("protocol", 0) >= 2)
+        except LiveBridgeError: return False
+
+    def is_connected(self, bridge_id=None, window_id=None):
+        wanted = window_id or bridge_id
+        return any(not wanted or key[0] == wanted for key in self._tcp)
+
+    def close(self):
+        with self._tcp_lock:
+            for sock in self._tcp.values():
+                try: sock.close()
+                except OSError: pass
+            self._tcp.clear()
+        with self._instance_lock:
+            self._instance_cache.clear()
 
     def _select_instance(self, bridge_id: str | None = None) -> LiveBridgeInstance:
         requested = bridge_id or self.bridge_id

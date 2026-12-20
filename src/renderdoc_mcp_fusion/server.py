@@ -107,7 +107,7 @@ def create_server(config=None, *, router=None, manage_lifespan=True):
             logging.exception("Unhandled Fusion operation %s", name)
             response = {"ok": False, "error": {"code": "INTERNAL_ERROR",
                 "message": "Operation failed; see the shared service log"}}
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps(response, ensure_ascii=False, allow_nan=False))],
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(response, ensure_ascii=False, separators=(",", ":"), allow_nan=False))],
             structuredContent=response, isError=not response["ok"])
 
     return server

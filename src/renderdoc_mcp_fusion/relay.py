@@ -29,6 +29,10 @@ def _reject_constant(value):
     raise ValueError("Non-finite JSON number: " + value)
 
 
+class _HubStaleError(ConnectionError):
+    pass
+
+
 class Relay:
     def __init__(self, config, *, request_timeout=300, heartbeat_interval=5):
         if not math.isfinite(request_timeout) or request_timeout <= 0:
@@ -56,6 +60,7 @@ class Relay:
         self._lease_lock = threading.Lock()
         self._record = None
         self._heartbeat_thread = None
+        self._pool = {}
 
     def queue_request(self, message):
         if isinstance(message, dict) and "id" in message and _valid_id(message["id"]):
@@ -104,6 +109,11 @@ class Relay:
             self._cancelled_queued.clear()
         for request_id in requests:
             self.cancel(request_id)
+        with self._lock:
+            pooled = [c for bucket in self._pool.values() for c in bucket]
+            self._pool.clear()
+        for connection in pooled:
+            connection.close()
         with self._lease_lock:
             record, self._record = self._record, None
             if record is not None:
@@ -154,6 +164,7 @@ class Relay:
         class Connection(http.client.HTTPConnection):
             def connect(self):
                 super().connect()
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 with relay._lock:
                     relay._sockets[key] = self.sock
                     aborted = relay._closed.is_set() or cancelled.is_set()
@@ -161,23 +172,40 @@ class Relay:
                     self.close()
                     raise RuntimeError("Request cancelled before transmission")
 
-        connection = Connection("127.0.0.1", port, timeout=self.request_timeout)
+        pool_key = (port, token)
         with self._lock:
             if self._closed.is_set() or cancelled.is_set():
                 raise RuntimeError("Request cancelled before transmission")
+            bucket = self._pool.get(pool_key, [])
+            reused = bool(bucket)
+            connection = bucket.pop() if reused else Connection("127.0.0.1", port, timeout=self.request_timeout)
             self._connections[key] = connection
+        connection._pool_key = pool_key
         response = None
+        stale = False
         try:
             body = json.dumps(message, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            connection.request("POST", "/mcp", body=body, headers={
-                "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                "MCP-Protocol-Version": self.protocol, "Authorization": "Bearer " + token,
-                "X-Fusion-Client": self.client_id,
-            })
-            response = connection.getresponse()
+            try:
+                connection.request("POST", "/mcp", body=body, headers={
+                    "Connection": "keep-alive", "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": self.protocol, "Authorization": "Bearer " + token,
+                    "X-Fusion-Client": self.client_id,
+                })
+                response = connection.getresponse()
+            except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected,
+                    http.client.BadStatusLine) as exc:
+                # Only retry automatically when the request could not have been
+                # executed (connection refused or a stale pooled keep-alive socket).
+                if isinstance(exc, ConnectionRefusedError) or reused:
+                    stale = True
+                    raise _HubStaleError(str(exc)) from exc
+                raise
             payload = response.read(MAX_RESPONSE + 1)
             if len(payload) > MAX_RESPONSE:
                 raise RuntimeError("Shared MCP response exceeded 8 MiB")
+            if response.status in (403, 409):
+                stale = True
+                raise _HubStaleError("Shared MCP Hub connection is stale")
             if response.status != 200:
                 raise RuntimeError("Shared MCP Hub returned HTTP " + str(response.status))
             result = json.loads(payload, parse_constant=_reject_constant)
@@ -191,9 +219,19 @@ class Relay:
                 if self._connections.get(key) is connection:
                     self._connections.pop(key, None)
                     self._sockets.pop(key, None)
+            reusable = (response is not None and response.status == 200 and not stale
+                        and not response.will_close and not cancelled.is_set() and not self._closed.is_set())
             if response is not None:
                 response.close()
-            connection.close()
+            if reusable:
+                with self._lock:
+                    bucket = self._pool.setdefault(connection._pool_key, [])
+                    if len(bucket) < 4:
+                        bucket.append(connection)
+                    else:
+                        connection.close()
+            else:
+                connection.close()
 
     def handle(self, message):
         if (not isinstance(message, dict) or message.get("jsonrpc") != "2.0"
@@ -223,14 +261,31 @@ class Relay:
                 return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": "Request ID is already in flight"}}
             self._requests[key] = cancelled
         try:
-            with self._startup_lock:
-                if self._closed.is_set() or cancelled.is_set():
-                    raise RuntimeError("Request cancelled before Hub startup")
-                record = ensure_service(self.config, client_id=self.client_id)
-                self._remember_service(record)
+            with self._lease_lock:
+                record = self._record
+            if record is None:
+                with self._startup_lock:
+                    if self._closed.is_set() or cancelled.is_set():
+                        raise RuntimeError("Request cancelled before Hub startup")
+                    record = ensure_service(self.config, client_id=self.client_id)
+                    self._remember_service(record)
             if self._closed.is_set() or cancelled.is_set():
                 raise RuntimeError("Request cancelled before transmission")
-            result = self._forward(message, record, cancelled)
+            try:
+                result = self._forward(message, record, cancelled)
+            except _HubStaleError:
+                if cancelled.is_set() or self._closed.is_set():
+                    raise
+                # Discard every keep-alive connection tied to the stale Hub.
+                stale_key = (record.get("port"), record.get("token"))
+                with self._lock:
+                    stale_connections = self._pool.pop(stale_key, [])
+                for connection in stale_connections:
+                    connection.close()
+                with self._startup_lock:
+                    record = ensure_service(self.config, client_id=self.client_id)
+                    self._remember_service(record)
+                result = self._forward(message, record, cancelled)
             if message["method"] == "initialize" and isinstance(result.get("result"), dict):
                 protocol = result["result"].get("protocolVersion")
                 if isinstance(protocol, str):

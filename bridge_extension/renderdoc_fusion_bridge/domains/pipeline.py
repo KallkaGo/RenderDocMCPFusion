@@ -143,14 +143,24 @@ class ShaderSupportMixin:
             except Exception:
                 refl_obj = reflection
 
+            rid_text = str(getattr(refl_obj, "resourceId", "") or "")
+            cacheable = bool(rid_text and "Null" not in rid_text and rid_text != "ResourceId::0")
+            cache = self._ensure_capture_cache().setdefault("disasm_cache", {}) if cacheable else None
+            key = (str(pipe_obj), rid_text, str(target)) if cacheable else None
+            if cache is not None and key in cache:
+                return dict(cache[key])
+
             disasm = controller.DisassembleShader(pipe_obj, refl_obj, target)
             lines = [line for line in disasm.splitlines() if line.strip()]
-            return {
+            result = {
                 "target": target,
                 "text": "\n".join(lines),
                 "line_count": len(lines),
                 "error": None,
             }
+            if cache is not None:
+                cache[key] = dict(result)
+            return result
         except Exception as exc:
             return {
                 "target": None,
@@ -161,6 +171,32 @@ class ShaderSupportMixin:
 
 
 class PipelineStateServiceMixin(ShaderSupportMixin):
+    def _collect_pipeline_state(self, controller, eid, action_type=None):
+        action_type = action_type or self._action_type(self.ctx.GetAction(eid))
+        result = {"eid": eid, "api": str(self.ctx.APIProps().pipelineType), "ia": {}, "sh": {},
+                  "res": {"srv": 0, "uav": 0, "cbv": 0, "smp": 0, "rt": None, "ds": None}}
+        self._set_frame_event(controller, eid, force=False)
+        pipe = controller.GetPipelineState()
+        try: result["ia"] = {"topo": str(pipe.GetPrimitiveTopology())}
+        except Exception as exc: self._warn_swallow("pipeline.inspect.ia_state", exc)
+        stages = [("vs", rd.ShaderStage.Vertex), ("hs", rd.ShaderStage.Hull), ("ds", rd.ShaderStage.Domain),
+                  ("gs", rd.ShaderStage.Geometry), ("ps", rd.ShaderStage.Pixel), ("cs", rd.ShaderStage.Compute)]
+        for short, stage in stages:
+            if (short == "cs") != (action_type == "Dispatch"): continue
+            try: shader = pipe.GetShader(stage); text = str(shader)
+            except Exception: continue
+            if not text or "Null" in text or text == "ResourceId::0": continue
+            try:
+                refl = pipe.GetShaderReflection(stage)
+                result["sh"][short] = self._shader_info(refl, shader, pipe.GetShaderEntryPoint(stage))
+                for key, getter in (("srv", pipe.GetReadOnlyResources), ("uav", pipe.GetReadWriteResources), ("cbv", pipe.GetConstantBlocks), ("smp", pipe.GetSamplers)):
+                    try: result["res"][key] += len(getter(stage, False))
+                    except Exception as exc: self._warn_swallow("pipeline.inspect." + key, exc)
+            except Exception: continue
+        outputs = output_binding_summary(pipe); result["res"].update(rt=outputs["rt"], ds=outputs["ds"])
+        if outputs["errors"]: result["unsupported"] = outputs["errors"]
+        return result
+
     def inspect_pipeline_state(self, params):
         if not self.ctx.IsCaptureLoaded():
             return self._no_capture()
@@ -196,7 +232,8 @@ class PipelineStateServiceMixin(ShaderSupportMixin):
         include_graphics = action_type != "Dispatch"
 
         def collect(controller):
-            controller.SetFrameEvent(eid, True)
+            result.clear(); result.update(self._collect_pipeline_state(controller, eid, action_type)); return
+            self._set_frame_event(controller, eid, force=False)
             pipe = controller.GetPipelineState()
 
             try:
@@ -253,7 +290,7 @@ class PipelineStateServiceMixin(ShaderSupportMixin):
             if outputs['errors']:
                 result['unsupported'] = outputs['errors']
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
 
         return {
             "ok": True,

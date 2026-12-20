@@ -383,7 +383,8 @@ def _child_environment(config, spec):
             "RENDERDOC_FUSION_RENDERDOC": str(config.gui_executable or ""),
             "RENDERDOC_FUSION_GUI_AUTOSTART": "1" if config.gui_autostart else "0",
             "RENDERDOC_FUSION_GUI_VISIBLE": "1" if config.gui_visible else "0",
-            "RENDERDOC_FUSION_GUI_START_TIMEOUT": str(config.gui_start_timeout)}
+            "RENDERDOC_FUSION_GUI_START_TIMEOUT": str(config.gui_start_timeout),
+            "RENDERDOC_FUSION_PROFILE": "1" if os.environ.get("RENDERDOC_FUSION_PROFILE") == "1" else "0"}
 
 
 def ensure_service(config, client_id=None):

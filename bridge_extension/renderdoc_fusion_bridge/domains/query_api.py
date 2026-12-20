@@ -24,6 +24,7 @@ import base64
 import math
 
 import renderdoc as rd
+from .base import ReplayFatalBridgeError
 
 from .inventory import _plain
 
@@ -74,7 +75,7 @@ def _rid_key(value):
 
 
 class QueryAPIServiceMixin:
-    def _query(self, params, operation, event=False):
+    def _query(self, params, operation, event=False, force_event=False):
         if not self.ctx.IsCaptureLoaded():
             return self._no_capture()
         result = {}
@@ -82,21 +83,33 @@ class QueryAPIServiceMixin:
         def collect(controller):
             try:
                 if event:
-                    controller.SetFrameEvent(self._query_eid(controller, params), True)
+                    self._set_frame_event(controller, self._query_eid(controller, params), force=force_event)
                 data, truncated = operation(controller)
                 result.update({"ok": True, "mode": "summary", "data": data, "err": None,
                                "meta": {"cap": "active", "truncated": bool(truncated)}})
             except (ValueError, TypeError, KeyError) as exc:
                 result.update(self._query_error("invalid_query", str(exc)))
             except Exception as exc:
+                if isinstance(exc, ReplayFatalBridgeError) or exc.__class__.__name__ == "ReplayFatalBridgeError":
+                    raise
                 result.update(self._query_error("query_failed", str(exc)))
 
-        self.ctx.Replay().BlockInvoke(collect)
+        try:
+            self._replay_invoke(collect)
+        except Exception as exc:
+            if isinstance(exc, ReplayFatalBridgeError) or exc.__class__.__name__ == "ReplayFatalBridgeError":
+                raise
+            if not result:
+                result.update(self._query_error("query_failed", str(exc)))
         return result
 
-    @staticmethod
-    def _query_eid(controller, params):
+    def _query_eid(self, controller, params):
         eid = _integer(params, "eid", minimum=1)
+        valid = self._get_action_index().get("valid_eids", set())
+        if valid:
+            if eid in valid:
+                return eid
+            raise ValueError("Event not found in capture: {}".format(eid))
         # Native SetFrameEvent returns no status and forwards arbitrary IDs to
         # the driver. Validate against actual actions/API events first so a
         # misspelled event cannot produce evidence labeled with a wrong eid.
@@ -114,12 +127,16 @@ class QueryAPIServiceMixin:
                 "err": {"code": code, "msg": message},
                 "meta": {"cap": "active", "truncated": False}}
 
-    @staticmethod
-    def _query_resource(controller, params, kind):
+    def _query_resource(self, controller, params, kind):
         wanted = params.get("rid", params.get("resource_id"))
         if wanted is None:
             raise ValueError("rid is required")
-        items = controller.GetTextures() if kind == "texture" else controller.GetBuffers()
+        cache = self._get_resource_cache(controller)
+        items = cache["textures"] if kind == "texture" else cache["buffers"]
+        by_rid = cache["textures_by_rid"] if kind == "texture" else cache["buffers_by_rid"]
+        found = by_rid.get(_rid_key(wanted))
+        if found is not None:
+            return found
         for item in items:
             if _rid_key(item.resourceId) == _rid_key(wanted):
                 return item
@@ -133,20 +150,23 @@ class QueryAPIServiceMixin:
                 "arraysize": int(texture.arraysize), "ms_samples": int(texture.msSamp),
                 "byte_size": int(texture.byteSize), "type": str(texture.type)}
 
-    @staticmethod
-    def _query_names(controller):
-        return {str(item.resourceId): str(item.name) for item in controller.GetResources()}
+    def _query_names(self, controller):
+        return self._get_resource_cache(controller)["resource_names"]
 
     def get_textures(self, params):
         def collect(controller):
-            names = self._query_names(controller)
-            return _page(params, controller.GetTextures(), lambda t: self._texture_record(t, names))
+            cache = self._get_resource_cache(controller)
+            names = cache["resource_names"]
+            textures = cache["textures"] if cache.get("textures") is not None else controller.GetTextures()
+            return _page(params, textures, lambda t: self._texture_record(t, names))
         return self._query(params, collect)
 
     def get_buffers(self, params):
         def collect(controller):
-            names = self._query_names(controller)
-            return _page(params, controller.GetBuffers(), lambda b: {
+            cache = self._get_resource_cache(controller)
+            names = cache["resource_names"]
+            buffers = cache["buffers"] if cache.get("buffers") is not None else controller.GetBuffers()
+            return _page(params, buffers, lambda b: {
                 "rid": str(b.resourceId), "name": names.get(str(b.resourceId), ""),
                 "length": int(b.length), "creation_flags": str(b.creationFlags)})
         return self._query(params, collect)
@@ -196,7 +216,7 @@ class QueryAPIServiceMixin:
                     "mip": sub.mip, "slice_index": sub.slice, "sample": sub.sample,
                     "length": len(data), "returned_bytes": len(returned),
                     "base64": base64.b64encode(returned).decode("ascii")}, len(returned) < len(data)
-        return self._query(params, collect, event=True)
+        return self._query(params, collect, event=True, force_event=True)
 
     def get_buffer_contents(self, params):
         def collect(controller):
@@ -216,7 +236,7 @@ class QueryAPIServiceMixin:
                     "requested_length": length, "length": len(data), "returned_bytes": len(data),
                     "buffer_length": int(buffer.length), "base64": base64.b64encode(data).decode("ascii"),
                     "hex": data[:512].hex()}, len(data) < requested
-        return self._query(params, collect, event=True)
+        return self._query(params, collect, event=True, force_event=False)
 
     def _query_pixel(self, controller, params):
         texture = self._query_resource(controller, params, "texture")
@@ -231,7 +251,7 @@ class QueryAPIServiceMixin:
             texture, sub, x, y, cast = self._query_pixel(controller, params)
             return {"rid": str(texture.resourceId), "x": x, "y": y,
                     "value": _json(controller.PickPixel(texture.resourceId, x, y, sub, cast))}, False
-        return self._query(params, collect, event=True)
+        return self._query(params, collect, event=True, force_event=True)
 
     def get_texture_minmax(self, params):
         def collect(controller):
@@ -239,7 +259,7 @@ class QueryAPIServiceMixin:
             sub = self._query_subresource(params, texture)
             minimum, maximum = controller.GetMinMax(texture.resourceId, sub, self._query_cast(params))
             return {"rid": str(texture.resourceId), "min": _json(minimum), "max": _json(maximum)}, False
-        return self._query(params, collect, event=True)
+        return self._query(params, collect, event=True, force_event=True)
 
     def pixel_history(self, params):
         def collect(controller):
@@ -250,7 +270,7 @@ class QueryAPIServiceMixin:
             page, truncated = _page(params, history, _json)
             page.update({"rid": str(texture.resourceId), "x": x, "y": y})
             return page, truncated
-        return self._query(params, collect, event=True)
+        return self._query(params, collect, event=True, force_event=True)
 
     def _query_debug(self, controller, params, start):
         maximum = _integer(params, "max_steps", 50, MAX_QUERY_ITEMS, 1)
@@ -306,7 +326,7 @@ class QueryAPIServiceMixin:
             result, truncated = self._query_debug(controller, params, lambda: controller.DebugPixel(x, y, inputs))
             result.update({"x": x, "y": y, "sample": inputs.sample, "primitive": inputs.primitive})
             return result, truncated
-        return self._query(params, collect, event=True)
+        return self._query(params, collect, event=True, force_event=True)
 
     def debug_vertex(self, params):
         def collect(controller):
@@ -317,7 +337,7 @@ class QueryAPIServiceMixin:
                 lambda: controller.DebugVertex(vertex, instance, index, view))
             result.update({"vertex_id": vertex, "instance_id": instance, "index": index, "view": view})
             return result, truncated
-        return self._query(params, collect, event=True)
+        return self._query(params, collect, event=True, force_event=True)
 
     def get_post_vs_data(self, params):
         def collect(controller):
@@ -329,7 +349,8 @@ class QueryAPIServiceMixin:
             mesh = controller.GetPostVSData(instance, view, getattr(rd.MeshDataStage, stage_name))
             return {"eid": int(params["eid"]), "instance_id": instance, "view": view,
                     "stage": stage_name, "mesh": _json(mesh)}, False
-        return self._query(params, collect, event=True)
+        return self._query(params, collect, event=True, force_event=True)
 
     def get_debug_messages(self, params):
         return self._query(params, lambda c: _page(params, c.GetDebugMessages(), _json))
+

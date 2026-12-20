@@ -6,18 +6,24 @@ import uuid
 
 
 def json_safe(value):
-    # IDs are normally already ResourceId strings. Preserve every larger integer
-    # exactly for JavaScript clients, including uint64 values in shader buffers.
-    if isinstance(value, bool):
+    if value is None or isinstance(value, (str, bool)):
         return value
-    if isinstance(value, int) and abs(value) > 9007199254740991:
-        return str(value)
-    if isinstance(value, float) and not math.isfinite(value):
+    if isinstance(value, int):
+        return str(value) if abs(value) > 9007199254740991 else value
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
         return {"$float": "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")}
     if isinstance(value, dict):
-        return {str(k): json_safe(v) for k, v in value.items()}
+        changed = False; result = {}
+        for key, item in value.items():
+            safe_key = str(key); safe = json_safe(item)
+            changed |= safe_key != key or safe is not item
+            result[safe_key] = safe
+        return result if changed else value
     if isinstance(value, (list, tuple)):
-        return [json_safe(v) for v in value]
+        result = [json_safe(item) for item in value]
+        return result if isinstance(value, tuple) or any(a is not b for a,b in zip(result,value)) else value
     return value
 
 

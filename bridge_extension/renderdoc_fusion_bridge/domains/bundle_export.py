@@ -85,7 +85,10 @@ class BundleExportServiceMixin:
         return "unknown"
 
     def _bundle_texture_bindings(self, controller, pipe, stage_name, stage_enum, errors=None):
-        textures = {str(tex.resourceId): tex for tex in controller.GetTextures()}
+        cache = self._get_resource_cache(controller)
+        textures_by_key = cache.get("textures_by_rid") or {}
+        if not textures_by_key:
+            textures_by_key = {str(tex.resourceId).split("::", 1)[-1]: tex for tex in controller.GetTextures()}
         refl = pipe.GetShaderReflection(stage_enum)
         result = []
         for usage, getter, reflection_key in (("srv", "GetReadOnlyResources", "readOnlyResources"),
@@ -112,7 +115,7 @@ class BundleExportServiceMixin:
                 for array_index, item in enumerate(resources):
                     descriptor = getattr(item, "descriptor", item)
                     rid = getattr(descriptor, "resource", getattr(descriptor, "resourceId", None))
-                    tex = textures.get(str(rid))
+                    tex = textures_by_key.get(str(rid).split("::", 1)[-1])
                     if tex is None:
                         continue
                     name = location.get("name") or ""
@@ -146,11 +149,13 @@ class BundleExportServiceMixin:
             result = []
             errors = []
             def collect(controller):
-                controller.SetFrameEvent(eid, True)
+                self._set_frame_event(controller, eid, force=False)
                 result.extend(self._bundle_texture_bindings(controller, controller.GetPipelineState(), stage, stage_enum, errors))
-            self.ctx.Replay().BlockInvoke(collect)
+            self._replay_invoke(collect)
             return self._bundle_reply({"eid": eid, "stage": stage, "textures": result, "errors": errors, "complete": not errors})
         except Exception as exc:
+            if exc.__class__.__name__ == "ReplayFatalBridgeError":
+                raise
             return self._bundle_reply(error=exc, code="bound_textures_failed")
 
     def export_drawcall(self, params):

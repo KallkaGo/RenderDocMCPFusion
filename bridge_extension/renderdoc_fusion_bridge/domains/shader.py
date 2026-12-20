@@ -732,6 +732,33 @@ class ShaderServiceMixin(ShaderSupportMixin):
 
         return bindings
 
+    def _collect_shader_inspect(self, controller, eid, stage_name, stage_enum, include_code=True):
+        """Collect shader inspection while already inside a replay invocation."""
+        self._set_frame_event(controller, eid, force=False)
+        pipe = controller.GetPipelineState()
+        shader = pipe.GetShader(stage_enum)
+        shader_str = str(shader)
+        if not shader_str or "Null" in shader_str or shader_str == "ResourceId::0":
+            return None
+        entry = pipe.GetShaderEntryPoint(stage_enum)
+        refl = pipe.GetShaderReflection(stage_enum)
+        blocks = list(getattr(refl, "constantBlocks", []) or [])
+        cbufs = []
+        for block_index, block in enumerate(blocks):
+            item = self._constant_buffer_summary(block, self._block_bind_slot(block, None, block_index))
+            item["block_index"] = block_index
+            cbufs.append(item)
+        return {
+            "eid": eid, "stage": str(stage_name).lower(), "shader_id": shader_str,
+            "shader": self._shader_info(refl, shader, entry),
+            "bind": {"srv": self._safe_len(lambda: refl.readOnlyResources), "uav": self._safe_len(lambda: refl.readWriteResources),
+                     "cbv": self._safe_len(lambda: refl.constantBlocks), "smp": self._safe_len(lambda: refl.samplers)},
+            "bindings": self._collect_shader_bindings(pipe, stage_enum, refl), "cbufs": cbufs,
+            "sig": {"inputs": self._signature_items(getattr(refl, "inputSignature", None), "input"),
+                    "outputs": self._signature_items(getattr(refl, "outputSignature", None), "output")},
+            "code": self._shader_snippet(controller, pipe, stage_enum, refl) if include_code else None,
+        }
+
     def inspect_shader(self, params):
         if not self.ctx.IsCaptureLoaded():
             return self._no_capture()
@@ -762,7 +789,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
 
         def collect(controller):
             nonlocal result
-            controller.SetFrameEvent(eid, True)
+            self._set_frame_event(controller, eid, force=False)
             pipe = controller.GetPipelineState()
             shader = pipe.GetShader(stage_enum)
             shader_str = str(shader)
@@ -818,7 +845,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                 "meta": {"cap": "active", "truncated": False},
             }
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
         return result
 
     def get_target_shader_encodings(self, params):
@@ -852,7 +879,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                 "meta": {"cap": "active", "truncated": False},
             }
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
         return result
 
     def apply_shader_edit(self, params):
@@ -907,7 +934,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
 
         def collect(controller):
             nonlocal result, old_local_replacement
-            controller.SetFrameEvent(eid, True)
+            self._set_frame_event(controller, eid, force=False)
             pipe = controller.GetPipelineState()
             shader = pipe.GetShader(stage_enum)
             shader_str = str(shader)
@@ -989,7 +1016,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
             old_local_replacement = replacements.get(shader_str)
 
             controller.ReplaceResource(shader, new_shader)
-            controller.SetFrameEvent(eid, True)
+            self._set_frame_event(controller, eid, force=False)
 
             replacements[shader_str] = new_shader
             replacement_to_original[str(new_shader)] = shader
@@ -1012,7 +1039,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                 "meta": {"cap": "active", "truncated": False},
             }
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
 
         if result and result.get("ok"):
             if old_local_replacement is not None:
@@ -1022,7 +1049,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                     except Exception as exc:
                         self._warn_swallow("shader.apply_edit.free_old", exc)
 
-                self.ctx.Replay().BlockInvoke(free_old)
+                self._replay_invoke(free_old)
 
         return result
 
@@ -1067,7 +1094,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                     original = replacement_to_original.get(str(replacements[key]))
                     original_key = key
             elif eid is not None and stage_enum is not None:
-                controller.SetFrameEvent(int(eid), True)
+                self._set_frame_event(controller, int(eid), force=False)
                 pipe = controller.GetPipelineState()
                 current_shader = pipe.GetShader(stage_enum)
                 current_key = str(current_shader)
@@ -1094,7 +1121,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
 
             controller.RemoveReplacement(original)
             if eid is not None:
-                controller.SetFrameEvent(int(eid), True)
+                self._set_frame_event(controller, int(eid), force=False)
 
             freed_replacement = replacement
             result = {
@@ -1110,7 +1137,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                 "meta": {"cap": "active", "truncated": False},
             }
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
 
         if result and result.get("ok"):
             if freed_replacement is not None:
@@ -1120,7 +1147,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                     except Exception as exc:
                         self._warn_swallow("shader.revert_edit.free_target", exc)
 
-                self.ctx.Replay().BlockInvoke(free_target)
+                self._replay_invoke(free_target)
 
         return result
 
@@ -1157,7 +1184,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
 
         def collect(controller):
             nonlocal result
-            controller.SetFrameEvent(eid, True)
+            self._set_frame_event(controller, eid, force=False)
             pipe = controller.GetPipelineState()
             shader = pipe.GetShader(stage_enum)
             shader_str = str(shader)
@@ -1220,7 +1247,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                 "meta": {"cap": "active", "truncated": False},
             }
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
         return result
 
     def get_shader_source(self, params):
@@ -1261,7 +1288,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
 
         def collect(controller):
             nonlocal result
-            controller.SetFrameEvent(eid, True)
+            self._set_frame_event(controller, eid, force=False)
             pipe = controller.GetPipelineState()
             shader = pipe.GetShader(stage_enum)
             shader_str = str(shader)
@@ -1337,7 +1364,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                 "meta": {"cap": "active", "truncated": code["truncated"]},
             }
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
         return result
 
     def inspect_cbuffer_values(self, params):
@@ -1376,7 +1403,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
 
         def collect(controller):
             nonlocal result
-            controller.SetFrameEvent(eid, True)
+            self._set_frame_event(controller, eid, force=False)
             pipe = controller.GetPipelineState()
             shader = pipe.GetShader(stage_enum)
             shader_str = str(shader)
@@ -1513,7 +1540,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                 "meta": {"cap": "active", "truncated": any_truncated},
             }
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
         return result
 
     def get_shader_code(self, params):
@@ -1554,7 +1581,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
 
         def collect(controller):
             nonlocal result
-            controller.SetFrameEvent(eid, True)
+            self._set_frame_event(controller, eid, force=False)
             pipe = controller.GetPipelineState()
             shader = pipe.GetShader(stage_enum)
             shader_str = str(shader)
@@ -1639,7 +1666,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                 "meta": {"cap": "active", "truncated": code["truncated"]},
             }
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
         return result
 
     def get_shader_disasm(self, params):
@@ -1678,7 +1705,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
 
         def collect(controller):
             nonlocal result
-            controller.SetFrameEvent(eid, True)
+            self._set_frame_event(controller, eid, force=False)
             pipe = controller.GetPipelineState()
             shader = pipe.GetShader(stage_enum)
             shader_str = str(shader)
@@ -1733,5 +1760,5 @@ class ShaderServiceMixin(ShaderSupportMixin):
                 "meta": {"cap": "active", "truncated": offset + len(window) < line_count},
             }
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
         return result

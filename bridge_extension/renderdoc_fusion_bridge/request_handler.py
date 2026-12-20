@@ -68,8 +68,19 @@ class RequestHandler:
         ):
             self._handlers[method] = getattr(observe_service, method)
         self._capture_service = capture_service
+        self._observe_service = observe_service
+        self._fatal_replay = None
+        observe_service._fatal_callback = self._record_fatal_replay
+        capture_service._fatal_callback = self._record_fatal_replay
+
+    def _record_fatal_replay(self, message):
+        self._fatal_replay = {"ok": False, "mode": "summary", "data": None,
+            "err": {"code": "replay_fatal_error", "msg": str(message)},
+            "meta": {"cap": "invalid", "truncated": False}}
 
     def _replay_failure(self):
+        if self._fatal_replay is not None:
+            return self._fatal_replay
         if not self._ctx.IsCaptureLoaded():
             return None
         failure = [None]
@@ -78,19 +89,20 @@ class RequestHandler:
         self._ctx.Replay().BlockInvoke(check)
         if failure[0] is None:
             return None
-        return {"ok": False, "mode": "summary", "data": None,
+        self._fatal_replay = {"ok": False, "mode": "summary", "data": None,
                 "err": {"code": "replay_fatal_error", "msg": failure[0]},
                 "meta": {"cap": "invalid", "truncated": False}}
+        return self._fatal_replay
 
     def describe_instance(self):
         """Return lightweight metadata for bridge discovery."""
         try:
-            status = self._capture_service.run({})
-            data = status.get("data") or {}
+            loaded = bool(self._ctx.IsCaptureLoaded())
+            path = self._ctx.GetCaptureFilename() if loaded else None
             return {
-                "loaded": bool(data.get("loaded")),
-                "capture_path": data.get("path"),
-                "api": data.get("api"),
+                "loaded": loaded,
+                "capture_path": path,
+                "api": (str(self._ctx.APIProps().pipelineType) if loaded else None),
             }
         except Exception as exc:
             return {
@@ -102,6 +114,15 @@ class RequestHandler:
         request_id = request.get("id")
         method = request.get("method")
         params = request.get("params", {})
+
+        expected = request.get("expected_capture_path")
+        recovery = method in {"ping", "open_capture", "close_capture", "load_latest_capture", "wait_for_new_capture"}
+        if expected and not recovery:
+            actual = self._ctx.GetCaptureFilename() if self._ctx.IsCaptureLoaded() else None
+            if not actual or not self._capture_service._same_path(actual, expected):
+                return {"id": request_id, "result": {"ok": False, "mode": "summary", "data": None,
+                    "err": {"code": "capture_changed", "msg": "The GUI changed capture; open the intended capture again"},
+                    "meta": {"cap": "invalid", "truncated": False}}}
 
         if method not in self._handlers:
             return {
@@ -115,17 +136,20 @@ class RequestHandler:
         try:
             # A fatal native error can leave a loaded capture backed by a dummy
             # driver. Its empty arrays are not valid analysis results.
-            recovery = method in {"ping", "open_capture", "close_capture", "load_latest_capture", "wait_for_new_capture"}
-            failure = None if recovery else self._replay_failure()
+            failure = None if recovery else self._fatal_replay
             if failure is not None:
                 return {"id": request_id, "result": failure}
             result = self._handlers[method](params)
-            if method != "ping":
-                failure = self._replay_failure()
-                if failure is not None:
-                    return {"id": request_id, "result": failure}
+            if method in {"open_capture", "close_capture", "load_latest_capture", "wait_for_new_capture"}:
+                self._fatal_replay = None
+                self._observe_service.invalidate_capture_cache()
+                self._capture_service.invalidate_capture_cache()
+            if (result.get("err") or {}).get("code") == "replay_fatal_error":
+                self._fatal_replay = result
             return {"id": request_id, "result": result}
         except Exception as exc:
+            if exc.__class__.__name__ == "ReplayFatalBridgeError":
+                return {"id": request_id, "result": self._fatal_replay}
             return {
                 "id": request_id,
                 "error": {

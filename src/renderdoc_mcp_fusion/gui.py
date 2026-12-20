@@ -34,7 +34,7 @@ GUI_SCHEMAS = {
     "get_capture_status": schema(),
     "find_events": schema({"q": field("string"), "marker": field("string"), "eid_min": EID, "eid_max": EID, "limit": field("integer", minimum=1, maximum=10000)}),
     "inspect_pipeline_state": schema({"eid": EID}, ["eid"]),
-    "get_draw_packet": schema({"eid": EID}, ["eid"]),
+    "get_draw_packet": schema({"eid": EID, "include_shader_code": field("boolean")}, ["eid"]),
     "inspect_shader": schema({"eid": EID, "stage": STAGE}, ["eid", "stage"]),
     "inspect_cbuffer_values": schema({"eid": EID, "stage": STAGE, "slot": field("integer", minimum=0), "raw": field("boolean")}, ["eid", "stage"]),
     "export_shader_raw_bytes": schema({"eid": EID, "stage": STAGE, "dest": field("string")}, ["eid", "stage", "dest"]),
@@ -78,6 +78,7 @@ class GuiBackend:
         self.launch_status = None
         self._start_task = None
         self._launch_records = {}
+        self._expected_capture_path = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fusion-gui")
         self.tools = {name: {"name": name, "description": "Fusion GUI bridge: " + name, "inputSchema": spec} for name, spec in GUI_SCHEMAS.items()}
 
@@ -94,8 +95,14 @@ class GuiBackend:
 
     @property
     def alive(self):
-        return (self.window_id is not None and not self.process_has_exited()
-                and self.client.available(self.window_id))
+        if self.window_id is None or self.process_has_exited():
+            return False
+        connected = getattr(self.client, "is_connected", lambda _w=None: False)(self.window_id)
+        return bool(connected or self.client.available(self.window_id))
+
+    @property
+    def supports_inline_capture_check(self):
+        return bool(self.window_id and getattr(self.client, "supports_inline_capture_check", lambda _w=None: False)(self.window_id))
 
     def windows(self):
         windows = []
@@ -312,14 +319,17 @@ class GuiBackend:
             raise FusionError("GUI_WINDOW_NOT_FOUND", "No matching GUI window is available after auto-start",
                               {"requested_window_id": window_id, "launch": record["status"], "windows": self.windows()})
 
-    async def call(self, name, arguments):
+    async def call(self, name, arguments, *, expected_capture_path=None):
+        if expected_capture_path is None:
+            expected_capture_path = self._expected_capture_path
         if self.window_id is None:
             raise BackendTransportError("SESSION_LOST", "No Fusion GUI window is selected")
         window_id = self.window_id
         client, process = self.client, self._process_ref
         pending = asyncio.get_running_loop().run_in_executor(self._executor,
             lambda: client.call(name, arguments, window_id=window_id,
-                                process_exited=process.exited if process else None))
+                                process_exited=process.exited if process else None,
+                                **({"expected_capture_path": expected_capture_path} if expected_capture_path is not None else {})))
         try:
             result = await asyncio.shield(pending)
         except asyncio.CancelledError:
@@ -341,6 +351,11 @@ class GuiBackend:
             self.window_id = None
             raise BackendTransportError("GUI_PROTOCOL", "GUI returned an invalid result envelope")
         if not result["ok"]:
+            if (result.get("err") or {}).get("code") == "capture_changed":
+                self.epoch += 1
+                self.window_id = None
+                getattr(client, "close", lambda: None)()
+                raise FusionError("CAPTURE_CHANGED", "The GUI changed capture; open the intended capture again", result.get("err"))
             if (result.get("err") or {}).get("code") == "replay_fatal_error":
                 self.epoch += 1
                 self.window_id = None
@@ -355,6 +370,10 @@ class GuiBackend:
             await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
         # Release our connection and process references. RenderDoc remains under
         # the user's control even after the last MCP client or hub has exited.
+        for client in (self._private_client, self._external_client, self.client):
+            close = getattr(client, "close", None)
+            if close:
+                close()
         self._executor.shutdown(wait=True)
         self._watch_active = False
         for process in self._process_refs:

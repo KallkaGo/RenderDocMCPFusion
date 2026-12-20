@@ -52,7 +52,7 @@ class TextureServiceMixin:
 
             def ctx_for_event(eid_local):
                 contexts = []
-                controller.SetFrameEvent(eid_local, True)
+                self._set_frame_event(controller, eid_local, force=False)
                 pipe = controller.GetPipelineState()
                 rid_str = str(tex_rid)
 
@@ -207,7 +207,7 @@ class TextureServiceMixin:
                 },
             }
 
-        self.ctx.Replay().BlockInvoke(collect)
+        self._replay_invoke(collect)
         return result
 
     @staticmethod

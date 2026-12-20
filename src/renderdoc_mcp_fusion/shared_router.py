@@ -165,11 +165,13 @@ class SharedRouter:
             raise FusionError(invalid[1], "Capture handle expired or changed; explicitly open the capture again")
         raise FusionError("CAPTURE_NOT_FOUND", "Unknown capture handle for this connection")
 
-    async def _validate(self, entry):
+    async def _validate(self, entry, *, force_remote=False):
         require(not entry.retired, "CAPTURE_NOT_FOUND", "Capture was released; open it again")
         require(self._fingerprint(entry.recipe["capture_path"]) == entry.fingerprint,
                 "CAPTURE_CHANGED", "The capture file changed; explicitly open it again")
-        await entry.router.require_session(reopen_headless=False)
+        gui = entry.router.backends["gui"]
+        await entry.router.require_session(reopen_headless=False,
+            verify_gui_capture=force_remote or not getattr(gui, "supports_inline_capture_check", False))
 
     @staticmethod
     def _response(data, capture_id=None):
@@ -287,7 +289,7 @@ class SharedRouter:
                 async with claimed.lock:
                     if not claimed.retired:
                         try:
-                            await self._validate(claimed)
+                            await self._validate(claimed, force_remote=True)
                         except FusionError as exc:
                             if not isinstance(exc, BackendTransportError) and exc.code not in INVALID_SESSION:
                                 raise
@@ -319,7 +321,7 @@ class SharedRouter:
                         require(entry.opened.get("ok"), "OPEN_FAILED", "Backend did not open the capture")
                         entry.failure = None
                     else:
-                        await self._validate(entry)
+                        await self._validate(entry, force_remote=True)
                 except FusionError as exc:
                     was_opened = entry.opened is not None
                     await self._invalidate(entry, exc.code)
@@ -389,7 +391,7 @@ class SharedRouter:
                                 "INVALID_BACKEND", "A capture handle cannot inspect another backend")
                         result = self._response(await entry.router.raw_tools(reopen_headless=False))
                     else:
-                        result = await entry.router.execute(name, args)
+                        result = await entry.router.execute(name, args, session_verified=True)
                 except asyncio.CancelledError:
                     await self._invalidate(entry, "CAPTURE_CHANGED")
                     raise

@@ -42,72 +42,88 @@ class PacketServiceMixin:
         return items
 
     def _pass_context_for_eid(self, eid):
-        path = self._find_action_path(self.ctx.CurRootActions(), int(eid))
-        if not path:
-            return {
-                "marker_path": "",
-                "markers": [],
-                "parent_pass": None,
-                "root_pass": None,
-                "position": {
-                    "index": None,
-                    "count": 0,
-                    "draw_dispatch_index": None,
-                    "draw_dispatch_count": 0,
-                },
-                "neighbors": {"prev": None, "next": None},
-            }
+        eid_int = int(eid)
+        cache = self._ensure_capture_cache()
+        ctx_cache = cache.setdefault("pass_context", {})
+        cached = ctx_cache.get(eid_int)
+        if cached is not None:
+            return cached
 
-        markers = [item for item in path[:-1] if self._is_marker_action(item)]
+        action_index = self._get_action_index()
+        by_eid = action_index.get("by_eid") or {}
+        action = by_eid.get(eid_int)
+        if action is not None:
+            markers = [item for item in (action_index.get("marker_path", {}).get(eid_int) or ()) if self._is_marker_action(item)]
+        else:
+            path = self._find_action_path(self.ctx.CurRootActions(), eid_int)
+            if not path:
+                return {
+                    "marker_path": "",
+                    "markers": [],
+                    "parent_pass": None,
+                    "root_pass": None,
+                    "position": {
+                        "index": None,
+                        "count": 0,
+                        "draw_dispatch_index": None,
+                        "draw_dispatch_count": 0,
+                    },
+                    "neighbors": {"prev": None, "next": None},
+                }
+            markers = [item for item in path[:-1] if self._is_marker_action(item)]
+
         marker_items = [{"eid": item.eventId, "name": self._action_name(item)} for item in markers]
         parent_marker = markers[-1] if markers else None
         root_marker = markers[0] if markers else None
-        owner_actions = parent_marker.children if parent_marker is not None else self.ctx.CurRootActions()
-        ordered = self._flatten_non_marker_actions(owner_actions)
-        draw_dispatch = [item for item in ordered if self._action_type(item) in ("Draw", "Dispatch")]
 
-        index = None
-        prev_item = None
-        next_item = None
-        for idx, item in enumerate(ordered):
-            if int(item.eventId) == int(eid):
-                index = idx + 1
-                if idx > 0:
-                    prev_item = ordered[idx - 1]
-                if idx + 1 < len(ordered):
-                    next_item = ordered[idx + 1]
-                break
+        summary_cache = cache.setdefault("marker_summary", {})
+        def marker_summary(marker):
+            if marker is None:
+                return None
+            meid = int(marker.eventId)
+            item = summary_cache.get(meid)
+            if item is None:
+                item = self._summarize_marker(self._action_name(marker), marker.eventId, marker.children)
+                summary_cache[meid] = item
+            return item
 
-        dd_index = None
-        for idx, item in enumerate(draw_dispatch):
-            if int(item.eventId) == int(eid):
-                dd_index = idx + 1
-                break
+        ordered_cache = cache.setdefault("marker_ordered", {})
+        owner_key = int(parent_marker.eventId) if parent_marker is not None else 0
+        ordered_info = ordered_cache.get(owner_key)
+        if ordered_info is None:
+            owner_actions = parent_marker.children if parent_marker is not None else self.ctx.CurRootActions()
+            ordered = self._flatten_non_marker_actions(owner_actions)
+            draw_dispatch = [item for item in ordered if self._action_type(item) in ("Draw", "Dispatch")]
+            ordered_pos = {int(item.eventId): idx for idx, item in enumerate(ordered)}
+            dd_pos = {int(item.eventId): idx + 1 for idx, item in enumerate(draw_dispatch)}
+            ordered_info = (ordered, ordered_pos, dd_pos, len(draw_dispatch))
+            ordered_cache[owner_key] = ordered_info
+        ordered, ordered_pos, dd_pos, dd_count = ordered_info
 
-        return {
+        pos = ordered_pos.get(eid_int)
+        index_1 = pos + 1 if pos is not None else None
+        prev_item = ordered[pos - 1] if pos is not None and pos > 0 else None
+        next_item = ordered[pos + 1] if pos is not None and pos + 1 < len(ordered) else None
+        dd_index = dd_pos.get(eid_int)
+
+        result = {
             "marker_path": " / ".join(item["name"] for item in marker_items if item.get("name")),
             "markers": marker_items,
-            "parent_pass": (
-                self._summarize_marker(self._action_name(parent_marker), parent_marker.eventId, parent_marker.children)
-                if parent_marker is not None
-                else None
-            ),
-            "root_pass": (
-                self._summarize_marker(self._action_name(root_marker), root_marker.eventId, root_marker.children)
-                if root_marker is not None
-                else None
-            ),
+            "parent_pass": marker_summary(parent_marker),
+            "root_pass": marker_summary(root_marker),
             "position": {
-                "index": index,
+                "index": index_1,
                 "count": len(ordered),
                 "draw_dispatch_index": dd_index,
-                "draw_dispatch_count": len(draw_dispatch),
+                "draw_dispatch_count": dd_count,
             },
             "neighbors": {
                 "prev": self._compact_action_ref(prev_item),
                 "next": self._compact_action_ref(next_item),
             },
         }
+        ctx_cache[eid_int] = result
+        return result
 
     def get_frame_packet(self, params):
         if not self.ctx.IsCaptureLoaded():
@@ -207,12 +223,18 @@ class PacketServiceMixin:
                 "meta": {"cap": "active", "truncated": False},
             }
 
-        pipe = self.inspect_pipeline_state({"eid": eid})
         kind = self._action_type(action)
-        if kind == "Dispatch":
-            shader = self.inspect_shader({"eid": eid, "stage": "cs"})
-        else:
-            shader = self.inspect_shader({"eid": eid, "stage": "ps"})
+        include_shader_code = bool(params.get("include_shader_code", True))
+        collected = {}
+        def collect(controller):
+            self._set_frame_event(controller, eid, force=False)
+            collected["pipe"] = self._collect_pipeline_state(controller, eid, kind)
+            stage_name = "cs" if kind == "Dispatch" else "ps"
+            collected["shader"] = self._collect_shader_inspect(controller, eid, stage_name,
+                self._stage_enum_from_name(stage_name), include_code=include_shader_code)
+            collected["io"] = self._collect_event_io_packet(controller, action, kind)
+            collected["state"] = self._collect_fixed_function_state(controller, eid)
+        self._replay_invoke(collect)
 
         packet = {
             "eid": eid,
@@ -223,10 +245,10 @@ class PacketServiceMixin:
                 "idx": int(getattr(action, "numIndices", 0) or 0),
                 "inst": int(getattr(action, "numInstances", 0) or 0),
             },
-            "pipe": pipe["data"] if pipe["ok"] else None,
-            "shader": shader["data"] if shader and shader["ok"] else None,
-            "io": self._event_io_packet(action, kind),
-            "state": self._fixed_function_state(eid),
+            "pipe": collected.get("pipe"),
+            "shader": collected.get("shader"),
+            "io": collected.get("io"),
+            "state": collected.get("state"),
         }
 
         return {
@@ -448,6 +470,10 @@ class PacketServiceMixin:
         return visit(action)
 
     def _event_io_packet(self, action, kind):
+        packet = self._collect_event_io_packet_wrapper(action, kind)
+        return packet
+
+    def _collect_event_io_packet_wrapper(self, action, kind, controller=None):
         packet = {
             "in_tex": [],
             "in_tex_meta": {
@@ -487,7 +513,7 @@ class PacketServiceMixin:
         eid = action.eventId
 
         def collect(controller):
-            controller.SetFrameEvent(eid, True)
+            self._set_frame_event(controller, eid, force=False)
             pipe = controller.GetPipelineState()
 
             if kind == "Dispatch":
@@ -666,7 +692,10 @@ class PacketServiceMixin:
             if len(downstream) >= packet["out_next_meta"]["use_cap"]:
                 packet["out_next_meta"]["truncated"] = True
 
-        self.ctx.Replay().BlockInvoke(collect)
+        if controller is None:
+            self._replay_invoke(collect)
+        else:
+            collect(controller)
         for item in packet["out_next"]:
             use_action = self.ctx.GetAction(int(item.get("eid", 0) or 0))
             if use_action is None:
@@ -679,7 +708,13 @@ class PacketServiceMixin:
             item["pass"] = root_pass.get("pass") or parent_pass.get("pass") or ctx.get("marker_path") or None
         return packet
 
-    def _fixed_function_state(self, eid):
+    def _collect_event_io_packet(self, controller, action, kind):
+        """Collect event IO using the caller's already-open replay invocation."""
+        # Reuse the established collector while avoiding a second BlockInvoke.
+        packet = self._collect_event_io_packet_wrapper(action, kind, controller)
+        return packet
+
+    def _fixed_function_state(self, eid, controller=None):
         state = {
             "api": str(self.ctx.APIProps().pipelineType),
             "source_api": None,
@@ -691,7 +726,7 @@ class PacketServiceMixin:
         }
 
         def collect(controller):
-            controller.SetFrameEvent(eid, True)
+            self._set_frame_event(controller, eid, force=False)
             if "D3D12" in state["api"]:
                 state["source_api"] = "D3D12"
                 getter_name = "GetD3D12PipelineState"
@@ -774,5 +809,11 @@ class PacketServiceMixin:
                 state["unsupported"]["rast"] = str(exc)
                 self._warn_swallow("packets.fixed_function_state.rasterizer_state", exc)
 
-        self.ctx.Replay().BlockInvoke(collect)
+        if controller is None:
+            self._replay_invoke(collect)
+        else:
+            collect(controller)
         return state
+
+    def _collect_fixed_function_state(self, controller, eid):
+        return self._fixed_function_state(eid, controller)
