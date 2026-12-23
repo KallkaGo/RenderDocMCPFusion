@@ -11,7 +11,7 @@ from mcp.types import CallToolResult, TextContent, Tool
 from .artifacts import json_safe
 from .config import Config
 from .errors import FusionError
-from .gui import EID, STAGE, field, schema
+from .gui import EID, EXPORT_EID, STAGE, field, schema
 from .shared_router import SharedRouter
 from . import __version__
 from .extended_api import PUBLIC_EXTRA_SPECS
@@ -19,7 +19,7 @@ from .extended_api import PUBLIC_EXTRA_SPECS
 
 EVENT = {"event_id": EID}
 DEST = {"output_path": field("string", description="Fresh output path. Existing files are never overwritten. Default: Fusion artifacts directory.")}
-RESOURCE = {**EVENT, "resource_id": field("string", pattern=r"^(ResourceId::)?[0-9]+$", description="Exact resource ID from this session, supplied as a string.")}
+RESOURCE = {"event_id": EXPORT_EID, "resource_id": field("string", pattern=r"^(ResourceId::)?[0-9]+$", description="Exact resource ID from this session, supplied as a string.")}
 SPECS = [
     ("get_backend_status", "Discover available GUI windows, headless runtime, capability limits, and the pinned capture session.", schema()),
     ("open_capture", "Open .rdc and pin the backend/capture. For continuous analysis always keep headless_mode='persistent'; large captures must never downgrade to on_demand. auto reuses this MCP's private GUI or starts one when RenderDoc is installed, otherwise uses headless. External manual GUI windows require an explicit window_id. gui also starts its bridge automatically: no shell command or manual extension setup is needed. GUI launch/query failures never switch backend.", schema({"capture_path": field("string"), "backend": field("string", enum=["auto", "headless", "gui"], default="auto"), "window_id": field("string"), "headless_mode": field("string", enum=["on_demand", "persistent"], default="on_demand", description="Use persistent for continuous analysis and large files.")}, ["capture_path"])),
@@ -29,10 +29,10 @@ SPECS = [
     ("get_shader_info", "Read shader reflection, disassembly, source or source-with-disassembly fallback (code). GUI text is paginated with offset/max_lines. Headless supports reflect/disasm only.", schema({**EVENT, "stage": STAGE, "mode": field("string", enum=["reflect", "disasm", "source", "code"], default="reflect"), "offset": field("integer", minimum=0), "max_lines": field("integer", minimum=1, maximum=10000), "file_index": field("integer", minimum=0)}, ["event_id"])),
     ("get_bindings", "Return actual GUI bound resources or explicitly labeled headless declarations. Never infer missing texture IDs.", schema(EVENT, ["event_id"])),
     ("get_cbuffer_data", "Read actual constant-buffer values, binding ID and offset through GUI. Bundled headless v0.3.0 reports unsupported.", schema({**EVENT, "stage": STAGE, "slot": field("integer", minimum=0)}, ["event_id"])),
-    ("export_buffer", "Export exact raw buffer bytes at an explicit event to a fresh file (supported on GUI and in-process Headless).", schema({**RESOURCE, **DEST, "offset": field("integer", minimum=0), "length": field("integer", minimum=0, description="0 means remaining bytes")}, ["event_id", "resource_id"])),
-    ("export_texture", "Export a texture image (PNG/HDR/DDS) at an explicit event to a fresh file (supported on GUI and in-process Headless).", schema({**RESOURCE, **DEST, "format": field("string", enum=["PNG", "HDR", "DDS"] )}, ["event_id", "resource_id"])),
+    ("export_buffer", "Export exact raw buffer bytes at an explicit event to a fresh file (supported on GUI and in-process Headless).", schema({**RESOURCE, **DEST, "offset": field("integer", minimum=0, maximum=2**64 - 1), "length": field("integer", minimum=0, maximum=2**64 - 1, description="0 means remaining bytes")}, ["event_id", "resource_id"])),
+    ("export_texture", "Export a fresh image at an explicit event on GUI or in-process Headless. DDS defaults to all mips and array slices. PNG/HDR use mip and slice 0.", schema({**RESOURCE, **DEST, "format": field("string", enum=["PNG", "HDR", "DDS"] )}, ["event_id", "resource_id"])),
     ("export_mesh", "Export post-transform GPU mesh data. GUI writes raw buffers/metadata to a fresh directory; headless writes OBJ positions/triangles. This does not recover the original rigged model.", schema({**EVENT, **DEST}, ["event_id"])),
-    ("export_render_target", "Headless: export RT PNG in-process using the active replay session (no capture reopen / no 2x RAM spike; falls back to CLI on legacy binaries).", schema({**EVENT, **DEST, "target": field("integer", minimum=0, maximum=7, default=0)}, ["event_id"])),
+    ("export_render_target", "Headless: export RT PNG in-process using the active replay session (only legacy binaries reopen via CLI).", schema({"event_id": EXPORT_EID, **DEST, "target": field("integer", minimum=0, maximum=7, default=0)}, ["event_id"])),
     ("list_backend_tools", "List permitted native operations with exact schemas. Does not change the selected capture/backend. backend may inspect a catalog before opening.", schema({"backend": field("string", enum=["gui", "headless"])})),
     ("call_backend_tool", "Call an allowed native tool in the current pinned session. Query list_backend_tools first. Pass event IDs explicitly. Lifecycle changes and unsafe default exports are blocked.", schema({"tool_name": field("string"), "arguments": field("object")}, ["tool_name"])),
     ("batch_query", "Run up to 64 read-only capture queries in one MCP call. Reduces LLM turn overhead; on GUI uses a single bridge TCP round-trip.", schema({"queries": field("array", items=schema({"tool": field("string"), "arguments": field("object")}, ["tool"]), minItems=1, maxItems=64), "stop_on_error": field("boolean", default=False)}, ["queries"])),

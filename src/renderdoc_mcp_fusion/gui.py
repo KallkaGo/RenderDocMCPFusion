@@ -27,6 +27,7 @@ def field(kind, **kwargs):
 
 
 EID = field("integer", minimum=1)
+EXPORT_EID = field("integer", minimum=1, maximum=2**32 - 1)
 STAGE = field("string", enum=["vs", "hs", "ds", "gs", "ps", "cs"])
 # This catalog deliberately exposes supported analysis operations, not every
 # editor mutation or optional decompiler bundled by the upstream repository.
@@ -38,8 +39,8 @@ GUI_SCHEMAS = {
     "inspect_shader": schema({"eid": EID, "stage": STAGE}, ["eid", "stage"]),
     "inspect_cbuffer_values": schema({"eid": EID, "stage": STAGE, "slot": field("integer", minimum=0), "raw": field("boolean")}, ["eid", "stage"]),
     "export_shader_raw_bytes": schema({"eid": EID, "stage": STAGE, "dest": field("string")}, ["eid", "stage", "dest"]),
-    "export_buffer": schema({"eid": EID, "rid": field("string"), "dest": field("string"), "offset": field("integer", minimum=0), "length": field("integer", minimum=0), "overwrite": field("boolean")}, ["eid", "rid", "dest"]),
-    "debug_save_texture": schema({"eid": EID, "rid": field("string"), "dest": field("string"), "format": field("string", enum=["PNG", "HDR", "DDS"]), "overwrite": field("boolean")}, ["eid", "rid", "dest"]),
+    "export_buffer": schema({"eid": EXPORT_EID, "rid": field("string"), "dest": field("string"), "offset": field("integer", minimum=0), "length": field("integer", minimum=0), "overwrite": field("boolean")}, ["eid", "rid", "dest"]),
+    "debug_save_texture": schema({"eid": EXPORT_EID, "rid": field("string"), "dest": field("string"), "format": field("string", enum=["PNG", "HDR", "DDS"]), "overwrite": field("boolean")}, ["eid", "rid", "dest"]),
     "export_postvs": schema({"eid": EID, "dest": field("string"), "first_instance": field("integer", minimum=0), "instance_count": field("integer", minimum=1), "view": field("integer", minimum=0)}, ["eid", "dest"]),
 }
 from .extended_api import GUI_EXTRA_SCHEMAS

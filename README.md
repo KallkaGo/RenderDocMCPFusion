@@ -274,9 +274,9 @@ GUI 模式需要 Fusion Bridge 读取 RenderDoc 数据。自动启动流程通�
 | 基本回放查询 | 两个后端均支持 `list_draws`、`get_pipeline_state`、`get_shader_info` 和 `get_bindings`；返回内容和完整程度不同 |
 | 资源查询、像素调试、绘制反查、光照分析、计数器和绘制包导出 | 对应的顶层工具使用 GUI |
 | headless 原生能力 | 先调用 `list_backend_tools`，再通过 `call_backend_tool` 调用目录中的工具；其中包含像素历史和调试等能力 |
-| 原始缓冲和纹理文件 | `export_buffer`、`export_texture` 使用 GUI |
+| 原始缓冲和纹理文件 | `export_buffer`、`export_texture` 支持 GUI 和随包 Headless 进程内导出。DDS 默认保留全部 Mip 与数组切片，PNG/HDR 取第 0 级和第 0 层。旧引擎缺少 outputPath 时不支持指定文件 |
 | 绘制后网格 | `export_mesh` 支持两个后端；输出格式不同 |
-| headless 渲染目标 | `export_render_target` 使用独立 CLI 导出 PNG |
+| headless 渲染目标 | `export_render_target` 复用当前回放进程导出 PNG。只有缺少 outputDir 的旧引擎才使用 CLI 重新打开捕获 |
 
 GUI 专用调用在 headless 捕获句柄上会返回 `UNSUPPORTED_OPERATION`。需要这些能力时，请重新调用 `open_capture` 并指定 `backend="gui"`。工具不会自动切换后端。
 

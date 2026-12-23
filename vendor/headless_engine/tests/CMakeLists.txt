@@ -26,6 +26,8 @@ add_executable(test-unit
     unit/test_serialization.cpp
     unit/session_stub.cpp
     unit/test_pass_analysis.cpp
+    unit/test_export.cpp
+    ../src/core/export_io.cpp
 )
 target_link_libraries(test-unit PRIVATE renderdoc-mcp-proto GTest::gtest_main)
 gtest_discover_tests(test-unit PROPERTIES LABELS unit)
@@ -37,7 +39,7 @@ if(TARGET renderdoc-mcp-lib)
 
     file(GLOB TEST_TOOLS_SOURCES integration/test_tools*.cpp)
     if(TEST_TOOLS_SOURCES)
-        add_executable(test-tools ${TEST_TOOLS_SOURCES})
+        add_executable(test-tools ../src/core/replay_marker.cpp ${TEST_TOOLS_SOURCES})
         target_link_libraries(test-tools PRIVATE renderdoc-mcp-lib GTest::gtest_main)
         target_compile_definitions(test-tools PRIVATE TEST_RDC_PATH="${RENDERDOC_TEST_CAPTURE}")
         gtest_discover_tests(test-tools PROPERTIES LABELS integration DISCOVERY_MODE PRE_TEST)

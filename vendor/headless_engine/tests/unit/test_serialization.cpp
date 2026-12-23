@@ -14,6 +14,8 @@ TEST(ResourceIdSerialization, InvalidFormat) {
     EXPECT_THROW(mcp::parseResourceId("123"), std::invalid_argument);
     EXPECT_THROW(mcp::parseResourceId("ResourceId:"), std::invalid_argument);
     EXPECT_THROW(mcp::parseResourceId(""), std::invalid_argument);
+    EXPECT_THROW(mcp::parseResourceId("ResourceId::102junk"), std::invalid_argument);
+    EXPECT_THROW(mcp::parseResourceId("ResourceId::-1"), std::invalid_argument);
 }
 
 // NOTE: actionFlagsToString uses RenderDoc's ActionFlags enum and lives in

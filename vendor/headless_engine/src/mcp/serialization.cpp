@@ -12,7 +12,8 @@ std::string resourceIdToString(core::ResourceId id) {
 
 core::ResourceId parseResourceId(const std::string& str) {
     const std::string prefix = "ResourceId::";
-    if (str.rfind(prefix, 0) != 0)
+    if (str.rfind(prefix, 0) != 0 || str.size() == prefix.size() ||
+        str.find_first_not_of("0123456789", prefix.size()) != std::string::npos)
         throw std::invalid_argument("Invalid ResourceId format: " + str);
     return std::stoull(str.substr(prefix.size()));
 }

@@ -10,7 +10,7 @@ import uuid
 from .client_context import current_client
 from .errors import BackendTransportError, FusionError, require
 from .gui import recoverable_windows
-from .router import Router, path_identity
+from .router import Router, path_identity, validate_export
 from .extended_api import PUBLIC_TO_NATIVE, list_capture_files
 
 
@@ -371,6 +371,9 @@ class SharedRouter:
             return await self._open(args, caller)
         capture_id = args.pop("capture_id", None)
         entry = self._lookup(capture_id, caller)
+        # Reject invalid exports before reopening an on-demand capture. Publication
+        # is atomic across entries and processes, independent of this replay lock.
+        validate_export(name, args)
         entry.pending += 1
         try:
             async with entry.lock:

@@ -8,7 +8,8 @@
   "sourcePatches": [
     "Windows CLI: convert UTF-16 command-line arguments to UTF-8 before parsing and RenderDoc capture access.",
     "Phase 2 headless replay performance: capture-lifetime texture/resource/pass indexes and dirty-aware SetFrameEvent fast path; rebuilt with MSVC 19.51 against RenderDoc v1.46.",
-    "In-process headless export: added explicit eventId, outputDir/outputPath, format, and UTF-8 path support to export_render_target, export_texture, and export_buffer to avoid reopening captures in a second CLI process."
+    "In-process headless export: added explicit eventId, outputDir/outputPath, format, and UTF-8 path support to export_render_target, export_texture, and export_buffer to avoid reopening captures in a second CLI process.",
+    "Headless export integrity (Fusion baseline d3d2e6b): validate action IDs before seeking, enforce exact buffer ranges and 8 MiB reads, check writes and close, publish via exclusive sibling files without replacement, preserve omitted DDS mips and slices."
   ],
   "buildMode": "local-msvc",
   "licenses": [
@@ -19,8 +20,8 @@
   "files": {
     "d3dcompiler_47.dll": "e407b9ffadef47e87994dc488214f75405cf04ee99589f2315fc7ab99fd1dfe2",
     "dbghelp.dll": "1387a9f99c2f4342dea0d68208081f936b10a0049d28478c896b808c5c13d057",
-    "renderdoc-cli.exe": "676f56c867c22f485755b39ec79011ea93b52eb576b8e3d38e00efaaf25418fa",
-    "renderdoc-mcp.exe": "07cd938bc40eb9e432a1cbab1ea444a985923250ceda5859ccab61d6071b4b23",
+    "renderdoc-cli.exe": "dd62f3c27b37475f08f20566405f9430520efe8108ad1c747005c9e0ae086d0e",
+    "renderdoc-mcp.exe": "988a129a89d6a8f3a68c9b12e5d211cce727318042d8bbdabe57cdf47df66db3",
     "renderdoc.dll": "195addfdd8aee0c657ba158d26305a5445eb26886a1a4e85c4edba2e7773bdac",
     "renderdoc.json": "1cad6c50fd65f5dbdcb457aeac8a1c6ee5470d66655c6cbf0929f5b807b18bdc",
     "symsrv.dll": "1d91eab8b40e70c7db6d53d3b15d50bf0784f113307307395302333003b63d98",
@@ -37,26 +38,39 @@
     "compiler": "MSVC 19.51.36260.0 (v145)",
     "windows_sdk": "10.0.26100.0",
     "cmake": "4.3.3",
-    "engine_cxx_flags": "/utf-8"
+    "engine_cxx_flags": "/EHsc /utf-8"
   },
   "validation": {
     "fixture": "vendor/headless_engine/tests/fixtures/vkcube.rdc",
     "api": "Vulkan",
     "checks": [
       "initialize",
-      "52-tool-catalog",
       "capture-replay",
-      "pipeline",
-      "shader-disassembly",
-      "shader-reflection",
-      "mesh-export",
-      "cli-info",
-      "cli-info-unicode-path",
+      "export-buffer-exact-range",
+      "export-event-rejection",
+      "export-no-replace",
+      "export-texture-png-hdr-dds-single-layer",
+      "export-rt-in-process",
+      "export-unicode-paths",
+      "persistent-and-on-demand",
+      "two-replay-races-20-buffer-20-texture",
+      "raw-exports-blocked",
       "cli-export-rt-unicode-path"
     ],
     "unverifiedApis": [
-      "D3D11",
       "D3D12"
-    ]
+    ],
+    "additionalValidation": {
+      "api": "D3D11",
+      "fixture": "Synthetic 512 MiB vertex buffer, RGBA8 64x64 cubemap and 3-slice texture array with four mip levels",
+      "fixtureSha256": "58c43b2874973451b4e99429448c9b2aac18b7301811cc141d48b252621c17c0",
+      "eventId": 4,
+      "checks": [
+        "64 and 512 MiB exports, 3 trials each with baseline digest comparison and private memory sampling",
+        "GUI and Headless DDS metadata and all 36 subresources",
+        "explicit mip 0, slice 0 and independently omitted dimensions",
+        "GUI 64-byte buffer readback"
+      ]
+    }
   }
 }

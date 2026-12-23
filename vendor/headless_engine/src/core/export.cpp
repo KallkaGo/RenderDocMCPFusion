@@ -1,4 +1,5 @@
 #include "core/export.h"
+#include "core/export_io.h"
 #include "core/errors.h"
 #include "core/session.h"
 
@@ -8,7 +9,6 @@
 #include <cctype>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <sstream>
 
@@ -56,18 +56,15 @@ core::ResourceId fromRdcResourceId(::ResourceId id) {
     return raw;
 }
 
-// Sanitize a string for use in a filename (replace :: with __ and : with _).
-std::string sanitizeForFilename(const std::string& s) {
-    std::string out = s;
-    for (size_t i = 0; i < out.size(); i++) {
-        if (out[i] == ':' && i + 1 < out.size() && out[i + 1] == ':') {
-            out[i]     = '_';
-            out[i + 1] = '_';
-        } else if (out[i] == ':') {
-            out[i] = '_';
-        }
-    }
-    return out;
+uint64_t saveTexture(IReplayController* ctrl, const TextureSave& save, const fs::path& path,
+                     const std::string& extension) {
+    export_io::PendingFile file(path, extension);
+    file.close(); // RenderDoc opens the reserved name itself.
+    const auto res = ctrl->SaveTexture(save, rdcstr(file.path().u8string().c_str()));
+    if (!res.OK())
+        throw CoreError(CoreError::Code::ExportFailed,
+                        "Failed to save texture: " + std::string(res.Message().c_str()));
+    return file.publish();
 }
 
 } // namespace
@@ -137,10 +134,7 @@ ExportResult exportRenderTarget(const Session& session,
     saveData.destType   = FileType::PNG;
     saveData.alpha      = AlphaMapping::Preserve;
 
-    ResultDetails res = ctrl->SaveTexture(saveData, rdcstr(outputPath.c_str()));
-    if (!res.OK())
-        throw CoreError(CoreError::Code::ExportFailed,
-                        "Failed to save render target: " + std::string(res.Message().c_str()));
+    const auto byteSize = saveTexture(ctrl, saveData, outFsPath, ".png");
 
     // Retrieve texture dimensions via O(1) cache.
     const core::ResourceId rawId = fromRdcResourceId(rtResourceId);
@@ -151,10 +145,6 @@ ExportResult exportRenderTarget(const Session& session,
         width  = it->second.width;
         height = it->second.height;
     }
-
-    std::error_code ec;
-    uint64_t byteSize = static_cast<uint64_t>(fs::file_size(outFsPath, ec));
-    if (ec) byteSize = 0;
 
     ExportResult result;
     result.outputPath  = outputPath;
@@ -172,8 +162,8 @@ ExportResult exportRenderTarget(const Session& session,
 ExportResult exportTexture(const Session& session,
                            ResourceId id,
                            const std::string& outputDir,
-                           uint32_t mip,
-                           uint32_t layer,
+                           std::optional<uint32_t> mip,
+                           std::optional<uint32_t> layer,
                            const std::string& format,
                            const std::string& outputPathOverride)
 {
@@ -195,22 +185,19 @@ ExportResult exportTexture(const Session& session,
         std::string idStr = "ResourceId__" + std::to_string(id);
         fs::path dirFs = toFsPath(outputDir);
         fs::create_directories(dirFs);
-        std::string filename = "tex_" + idStr + "_mip" + std::to_string(mip) + ext;
+        std::string filename = "tex_" + idStr + "_mip" + std::to_string(mip.value_or(0)) + ext;
         outFsPath = dirFs / filename;
     }
     std::string outputPath = fsPathToUtf8(outFsPath);
 
     TextureSave saveData = {};
     saveData.resourceId          = rdcId;
-    saveData.mip                 = static_cast<int32_t>(mip);
-    saveData.slice.sliceIndex    = static_cast<int32_t>(layer);
+    saveData.mip                 = export_io::subresource(mip, fileType == FileType::DDS);
+    saveData.slice.sliceIndex    = export_io::subresource(layer, fileType == FileType::DDS);
     saveData.destType            = fileType;
     saveData.alpha               = AlphaMapping::Preserve;
 
-    ResultDetails res = ctrl->SaveTexture(saveData, rdcstr(outputPath.c_str()));
-    if (!res.OK())
-        throw CoreError(CoreError::Code::ExportFailed,
-                        "Failed to save texture: " + std::string(res.Message().c_str()));
+    const auto byteSize = saveTexture(ctrl, saveData, outFsPath, ext);
 
     uint32_t width = 0, height = 0;
     const auto& texMap = session.texturesById();
@@ -220,18 +207,14 @@ ExportResult exportTexture(const Session& session,
         height = it->second.height;
     }
 
-    std::error_code ec;
-    uint64_t byteSize = static_cast<uint64_t>(fs::file_size(outFsPath, ec));
-    if (ec) byteSize = 0;
-
     ExportResult result;
     result.outputPath = outputPath;
     result.byteSize   = byteSize;
     result.width      = width;
     result.height     = height;
     result.resourceId = id;
-    result.mip        = mip;
-    result.layer      = layer;
+    result.mip        = mip.value_or(0);
+    result.layer      = layer.value_or(0);
     return result;
 }
 
@@ -250,7 +233,18 @@ ExportResult exportBuffer(const Session& session,
                         "No capture is open. Call open_capture first.");
 
     ::ResourceId rdcId = toRdcResourceId(id);
-    rdcarray<byte> data = ctrl->GetBufferData(rdcId, offset, size);
+    const auto& buffers = ctrl->GetBuffers();
+    const auto buffer = std::find_if(buffers.begin(), buffers.end(), [&](const auto& desc) {
+        return desc.resourceId == rdcId;
+    });
+    if (!id || buffer == buffers.end())
+        throw CoreError(CoreError::Code::InvalidResourceId, "Resource is not a buffer in this capture");
+    if (offset > buffer->length)
+        throw CoreError(CoreError::Code::ExportFailed, "Buffer offset exceeds resource length");
+    const uint64_t remaining = buffer->length - offset;
+    if (size > remaining)
+        throw CoreError(CoreError::Code::ExportFailed, "Buffer range exceeds resource length");
+    const uint64_t length = size ? size : remaining;
 
     fs::path outFsPath;
     if (!outputPathOverride.empty()) {
@@ -265,17 +259,13 @@ ExportResult exportBuffer(const Session& session,
     }
     std::string outputPath = fsPathToUtf8(outFsPath);
 
-    std::ofstream ofs(outFsPath, std::ios::binary);
-    if (!ofs)
-        throw CoreError(CoreError::Code::ExportFailed,
-                        "Failed to open output file: " + outputPath);
-    ofs.write(reinterpret_cast<const char*>(data.data()),
-              static_cast<std::streamsize>(data.size()));
-    ofs.close();
+    export_io::writeBuffer(outFsPath, offset, length, [&](uint64_t start, uint64_t count) {
+        return ctrl->GetBufferData(rdcId, start, count);
+    });
 
     ExportResult result;
     result.outputPath    = outputPath;
-    result.byteSize      = static_cast<uint64_t>(data.size());
+    result.byteSize      = length;
     result.resourceId    = id;
     result.offset        = offset;
     result.requestedSize = size;

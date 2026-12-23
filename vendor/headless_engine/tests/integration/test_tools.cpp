@@ -4,6 +4,9 @@
 #include "core/session.h"
 #include "core/diff_session.h"
 #include <filesystem>
+#include <fstream>
+#include <random>
+#include "core/errors.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -42,7 +45,12 @@ static bool doOpenCaptureSEH(Session* s)
 
 static void openCaptureImpl(Session* s)
 {
-    s->open(TEST_RDC_PATH);
+    try {
+        s->open(TEST_RDC_PATH);
+    } catch (const std::exception& e) {
+        std::cerr << "Capture open failed: " << e.what() << std::endl;
+        throw;
+    }
 }
 #endif
 
@@ -71,7 +79,7 @@ protected:
         ASSERT_TRUE(s_session.isOpen()) << "open_capture failed";
 
         // Navigate to first draw call
-        auto draws = s_registry.callTool("list_draws", ToolContext{s_session, s_diffSession}, {});
+        auto draws = s_registry.callTool("list_draws", ToolContext{s_session, s_diffSession}, json::object());
         ASSERT_TRUE(draws.contains("draws"));
         ASSERT_GT(draws["draws"].size(), 0u);
         uint32_t firstDrawEid = draws["draws"][0]["eventId"].get<uint32_t>();
@@ -119,7 +127,7 @@ TEST_F(RenderdocToolTest, OpenCapture_InvalidPath_Throws)
         {{"path", TEST_RDC_PATH}});
     ASSERT_FALSE(result.empty());
     // Re-navigate to the first draw
-    auto draws = s_registry.callTool("list_draws", ToolContext{s_session, s_diffSession}, {});
+    auto draws = s_registry.callTool("list_draws", ToolContext{s_session, s_diffSession}, json::object());
     if(draws.contains("draws") && draws["draws"].size() > 0)
     {
         uint32_t eid = draws["draws"][0]["eventId"].get<uint32_t>();
@@ -131,7 +139,7 @@ TEST_F(RenderdocToolTest, OpenCapture_InvalidPath_Throws)
 
 TEST_F(RenderdocToolTest, ListEvents_ReturnsNonEmpty)
 {
-    auto result = s_registry.callTool("list_events", ToolContext{s_session, s_diffSession}, {});
+    auto result = s_registry.callTool("list_events", ToolContext{s_session, s_diffSession}, json::object());
     ASSERT_TRUE(result.is_array());
     EXPECT_GT(result.size(), 0u);
 }
@@ -166,7 +174,7 @@ TEST_F(RenderdocToolTest, GotoEvent_InvalidId_NoThrow)
 
 TEST_F(RenderdocToolTest, ListDraws_HasCorrectFields)
 {
-    auto result = s_registry.callTool("list_draws", ToolContext{s_session, s_diffSession}, {});
+    auto result = s_registry.callTool("list_draws", ToolContext{s_session, s_diffSession}, json::object());
     ASSERT_GT(result["draws"].size(), 0u);
     auto& draw = result["draws"][0];
     EXPECT_TRUE(draw.contains("eventId"));
@@ -204,7 +212,7 @@ TEST_F(RenderdocToolTest, GetDrawInfo_InvalidId_Throws)
 
 TEST_F(RenderdocToolTest, GetPipelineState_ReturnsApiField)
 {
-    auto result = s_registry.callTool("get_pipeline_state", ToolContext{s_session, s_diffSession}, {});
+    auto result = s_registry.callTool("get_pipeline_state", ToolContext{s_session, s_diffSession}, json::object());
     EXPECT_FALSE(result.empty());
     EXPECT_TRUE(result.contains("api"));
 }
@@ -241,7 +249,7 @@ TEST_F(RenderdocToolTest, GetPipelineState_WithEventId)
 
 TEST_F(RenderdocToolTest, GetBindings_ReturnsData)
 {
-    auto result = s_registry.callTool("get_bindings", ToolContext{s_session, s_diffSession}, {});
+    auto result = s_registry.callTool("get_bindings", ToolContext{s_session, s_diffSession}, json::object());
     EXPECT_FALSE(result.empty());
     EXPECT_TRUE(result.contains("api"));
     EXPECT_TRUE(result.contains("stages"));
@@ -273,7 +281,7 @@ TEST_F(RenderdocToolTest, GetShader_UnboundStage_Throws)
 
 TEST_F(RenderdocToolTest, ListShaders_ReturnsData)
 {
-    auto result = s_registry.callTool("list_shaders", ToolContext{s_session, s_diffSession}, {});
+    auto result = s_registry.callTool("list_shaders", ToolContext{s_session, s_diffSession}, json::object());
     EXPECT_FALSE(result.empty());
     EXPECT_TRUE(result.contains("shaders"));
     EXPECT_TRUE(result.contains("count"));
@@ -303,7 +311,7 @@ TEST_F(RenderdocToolTest, SearchShaders_NoMatch_ReturnsEmptyMatches)
 
 TEST_F(RenderdocToolTest, GetCaptureInfo_ReturnsMetadata)
 {
-    auto result = s_registry.callTool("get_capture_info", ToolContext{s_session, s_diffSession}, {});
+    auto result = s_registry.callTool("get_capture_info", ToolContext{s_session, s_diffSession}, json::object());
     EXPECT_FALSE(result.empty());
     EXPECT_TRUE(result.contains("api"));
     EXPECT_TRUE(result.contains("totalEvents"));
@@ -314,7 +322,7 @@ TEST_F(RenderdocToolTest, GetCaptureInfo_ReturnsMetadata)
 
 TEST_F(RenderdocToolTest, GetStats_ReturnsData)
 {
-    auto result = s_registry.callTool("get_stats", ToolContext{s_session, s_diffSession}, {});
+    auto result = s_registry.callTool("get_stats", ToolContext{s_session, s_diffSession}, json::object());
     EXPECT_FALSE(result.empty());
     EXPECT_TRUE(result.contains("perPass"));
     EXPECT_TRUE(result.contains("topDraws"));
@@ -325,7 +333,7 @@ TEST_F(RenderdocToolTest, GetStats_ReturnsData)
 
 TEST_F(RenderdocToolTest, ListResources_ReturnsNonEmpty)
 {
-    auto result = s_registry.callTool("list_resources", ToolContext{s_session, s_diffSession}, {});
+    auto result = s_registry.callTool("list_resources", ToolContext{s_session, s_diffSession}, json::object());
     EXPECT_FALSE(result.empty());
     EXPECT_TRUE(result.contains("resources"));
     EXPECT_GT(result["resources"].size(), 0u);
@@ -345,7 +353,7 @@ TEST_F(RenderdocToolTest, GetResourceInfo_InvalidId_Throws)
 
 TEST_F(RenderdocToolTest, ListPasses_ReturnsList)
 {
-    auto result = s_registry.callTool("list_passes", ToolContext{s_session, s_diffSession}, {});
+    auto result = s_registry.callTool("list_passes", ToolContext{s_session, s_diffSession}, json::object());
     EXPECT_FALSE(result.empty());
     EXPECT_TRUE(result.contains("passes"));
     EXPECT_TRUE(result.contains("count"));
@@ -358,7 +366,7 @@ TEST_F(RenderdocToolTest, GetPassInfo_ValidEventId)
     // Use the first draw event ID - get_pass_info finds by event ID in the
     // root action tree. It may not be a pass marker, but it will still find
     // the action (even though it may have no children). We test it doesn't throw.
-    auto passes = s_registry.callTool("list_passes", ToolContext{s_session, s_diffSession}, {});
+    auto passes = s_registry.callTool("list_passes", ToolContext{s_session, s_diffSession}, json::object());
     if(passes["passes"].size() > 0)
     {
         uint32_t passEid = passes["passes"][0]["eventId"].get<uint32_t>();
@@ -385,45 +393,133 @@ TEST_F(RenderdocToolTest, GetPassInfo_InvalidEventId_Throws)
 
 // -- export_render_target -----------------------------------------------------
 
-TEST_F(RenderdocToolTest, ExportRenderTarget_CreatesPNG)
-{
-    s_registry.callTool("goto_event", ToolContext{s_session, s_diffSession}, {{"eventId", s_firstDrawEventId}});
-    auto result = s_registry.callTool("export_render_target", ToolContext{s_session, s_diffSession}, {});
-    if(result.contains("path"))
-    {
-        std::string path = result["path"].get<std::string>();
-        EXPECT_TRUE(fs::exists(path));
-        EXPECT_GT(fs::file_size(path), 0u);
+namespace {
+struct ExportDirectory {
+    fs::path path = fs::temp_directory_path() / ("fusion-export-" + std::to_string(std::random_device{}()));
+    ExportDirectory() {
+        if (!fs::create_directory(path)) throw std::runtime_error("Cannot reserve test directory");
     }
+    ~ExportDirectory() { std::error_code ec; fs::remove_all(path, ec); }
+};
+
+std::string readExport(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
 }
 
-// -- export_texture -----------------------------------------------------------
+TEST_F(RenderdocToolTest, ExportRenderTarget_CreatesPNG)
+{
+    ExportDirectory dir;
+    auto result = s_registry.callTool("export_render_target", ToolContext{s_session, s_diffSession},
+        {{"eventId", s_firstDrawEventId}, {"outputDir", dir.path.u8string()}});
+    auto file = dir.path / "rt_11_0.png";
+    ASSERT_EQ(result.at("path"), file.u8string());
+    EXPECT_EQ(readExport(file).substr(1, 3), "PNG");
+}
 
 TEST_F(RenderdocToolTest, ExportTexture_InvalidResourceId_Throws)
 {
-    EXPECT_THROW(
-        s_registry.callTool("export_texture", ToolContext{s_session, s_diffSession},
-            {{"resourceId", "ResourceId::0"}}),
-        std::exception);
+    ExportDirectory dir;
+    EXPECT_THROW(s_registry.callTool("export_texture", ToolContext{s_session, s_diffSession},
+        {{"resourceId", "ResourceId::0"}, {"outputDir", dir.path.u8string()}}), std::exception);
+    EXPECT_TRUE(fs::is_empty(dir.path));
 }
 
-// -- export_buffer ------------------------------------------------------------
-
-TEST_F(RenderdocToolTest, ExportBuffer_InvalidResourceId_WritesEmptyFile)
+TEST_F(RenderdocToolTest, ExportBuffer_InvalidResourceId_NoFile)
 {
-    // ResourceId::0 is not a valid buffer, but GetBufferData returns empty data
-    // rather than throwing. The tool writes a 0-byte file.
-    auto result = s_registry.callTool("export_buffer", ToolContext{s_session, s_diffSession},
-        {{"resourceId", "ResourceId::0"}});
-    EXPECT_TRUE(result.contains("path"));
-    EXPECT_EQ(result["byteSize"].get<uint64_t>(), 0u);
+    ExportDirectory dir;
+    for (const auto& rid : {"ResourceId::0", "ResourceId::102junk", "ResourceId::-1"}) {
+        EXPECT_THROW(s_registry.callTool("export_buffer", ToolContext{s_session, s_diffSession},
+            {{"resourceId", rid}, {"outputDir", dir.path.u8string()}}), std::exception);
+        EXPECT_TRUE(fs::is_empty(dir.path));
+    }
+}
+
+TEST_F(RenderdocToolTest, ExportBuffer_ExactRangeAndNoOverwrite)
+{
+    ExportDirectory dir;
+    auto file = dir.path / "out.bin";
+    auto run = [&](json offset, json size) {
+        return s_registry.callTool("export_buffer", ToolContext{s_session, s_diffSession},
+            {{"resourceId", "ResourceId::102"}, {"eventId", 11}, {"outputPath", file.u8string()},
+             {"offset", offset}, {"size", size}});
+    };
+    for (json value : json::array({-1, 0.5, true, "1", nullptr, UINT64_MAX, 1e25})) {
+        EXPECT_THROW(run(value, 0), std::exception);
+        EXPECT_THROW(run(0, value), std::exception);
+    }
+    EXPECT_THROW(run(1214, 4), std::exception);
+    EXPECT_THROW(run(1217, 0), std::exception);
+    ASSERT_TRUE(fs::is_empty(dir.path));
+    ASSERT_EQ(run(0, 0).at("byteSize"), 1216);
+    const auto reference = readExport(file);
+    ASSERT_EQ(reference.size(), 1216u);
+    EXPECT_THROW(run(0, 2), renderdoc::core::CoreError);
+    EXPECT_EQ(readExport(file), reference);
+    fs::remove(file);
+    EXPECT_EQ(run(1214, 0).at("byteSize"), 2);
+    EXPECT_EQ(readExport(file), reference.substr(1214));
+    fs::remove(file);
+    EXPECT_EQ(run(1216, 0).at("byteSize"), 0);
+    EXPECT_EQ(fs::file_size(file), 0u);
+}
+
+TEST_F(RenderdocToolTest, ExportInvalidEvents_KeepReplayState)
+{
+    ExportDirectory dir;
+    auto run = [&](const std::string& tool, json args) {
+        args["outputDir"] = dir.path.u8string();
+        return s_registry.callTool(tool, ToolContext{s_session, s_diffSession}, args);
+    };
+    auto rt = run("export_render_target", {{"eventId", 11}});
+    auto file = fs::u8path(rt.at("path").get<std::string>());
+    auto reference = readExport(file);
+    ASSERT_FALSE(reference.empty());
+    fs::remove(file);
+    for (auto tool : {"export_buffer", "export_texture", "export_render_target"}) {
+        json args = {{"resourceId", tool == std::string("export_buffer") ? json("ResourceId::102") : rt.at("resourceId")}};
+        for (auto value : json::array({4294967307ULL, 0, -1, 999999, UINT32_MAX, 4294967296ULL,
+                                       UINT64_MAX, 11.0, "11", true, nullptr})) {
+            SCOPED_TRACE(std::string(tool) + value.dump());
+            args["eventId"] = value;
+            EXPECT_THROW(run(tool, args), std::exception);
+            ASSERT_EQ(s_session.currentEventId(), 11u);
+            ASSERT_TRUE(fs::is_empty(dir.path));
+        }
+    }
+    run("export_render_target", json::object());
+    EXPECT_EQ(readExport(file), reference);
+}
+
+TEST_F(RenderdocToolTest, ExportTexture_DdsDefaultAndExplicitZero)
+{
+    ExportDirectory dir;
+    auto run = [&](const std::string& tool, json args) {
+        args["outputDir"] = dir.path.u8string();
+        return s_registry.callTool(tool, ToolContext{s_session, s_diffSession}, args);
+    };
+    auto rt = run("export_render_target", {{"eventId", 11}});
+    json args = {{"resourceId", rt.at("resourceId")}, {"format", "DDS"}};
+    EXPECT_THROW(run("export_buffer", args), renderdoc::core::CoreError);
+    auto result = run("export_texture", args);
+    auto file = fs::u8path(result.at("path").get<std::string>());
+    const auto reference = readExport(file);
+    EXPECT_EQ(reference.substr(0, 4), "DDS ");
+    EXPECT_THROW(run("export_texture", args), renderdoc::core::CoreError);
+    EXPECT_EQ(readExport(file), reference);
+    fs::remove(file);
+    args["mip"] = 0;
+    args["layer"] = 0;
+    run("export_texture", args);
+    EXPECT_EQ(readExport(file), reference);
 }
 
 // -- get_log ------------------------------------------------------------------
 
 TEST_F(RenderdocToolTest, GetLog_ReturnsMessages)
 {
-    auto result = s_registry.callTool("get_log", ToolContext{s_session, s_diffSession}, {});
+    auto result = s_registry.callTool("get_log", ToolContext{s_session, s_diffSession}, json::object());
     EXPECT_FALSE(result.empty());
     EXPECT_TRUE(result.contains("messages"));
     EXPECT_TRUE(result.contains("count"));

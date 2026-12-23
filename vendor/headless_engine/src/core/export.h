@@ -1,6 +1,7 @@
 #pragma once
 #include "core/types.h"
 #include <string>
+#include <optional>
 
 namespace renderdoc::core {
 
@@ -14,16 +15,16 @@ ExportResult exportRenderTarget(const Session& session,
                                 const std::string& outputDir,
                                 const std::string& outputPath = "");
 
-// Export a texture resource (PNG/DDS/HDR/EXR/JPG/BMP/TGA). mip and layer default to 0.
+// Export a texture resource (PNG/DDS/HDR/EXR/JPG/BMP/TGA). Omitted dimensions select all for DDS, zero otherwise.
 ExportResult exportTexture(const Session& session,
                            ResourceId id,
                            const std::string& outputDir,
-                           uint32_t mip = 0,
-                           uint32_t layer = 0,
+                           std::optional<uint32_t> mip = std::nullopt,
+                           std::optional<uint32_t> layer = std::nullopt,
                            const std::string& format = "PNG",
                            const std::string& outputPath = "");
 
-// Export buffer data to a binary file. size == 0 means read all bytes.
+// Export buffer data to a binary file. size == 0 means read all remaining bytes.
 ExportResult exportBuffer(const Session& session,
                           ResourceId id,
                           const std::string& outputDir,

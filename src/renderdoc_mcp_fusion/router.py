@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
 import json
@@ -40,6 +41,55 @@ BATCH_NATIVE_READONLY_TOOLS = frozenset((
     "get_bound_textures", "analyze_lighting", "find_draws_by_shader",
     "find_draws_by_resource", "find_draws_by_texture", "debug_vulkan_bindings",
 ))
+
+
+def validate_export(name, args):
+    if name not in ("export_buffer", "export_texture", "export_render_target"):
+        return
+    eid = args.get("event_id")
+    require(type(eid) is int and 1 <= eid < 2**32, "INVALID_ARGUMENT", "Expected event_id in 1..4294967295")
+    if name == "export_buffer":
+        for key in ("offset", "length"):
+            value = args.get(key, 0)
+            require(type(value) is int and 0 <= value < 2**64, "INVALID_ARGUMENT", f"Invalid {key}")
+    elif name == "export_texture":
+        fmt = args.get("format", "PNG")
+        require(type(fmt) is str and fmt in ("PNG", "HDR", "DDS"), "INVALID_ARGUMENT", "Expected format in PNG, HDR, DDS")
+    elif name == "export_render_target":
+        target = args.get("target", 0)
+        require(type(target) is int and 0 <= target <= 7, "INVALID_ARGUMENT", "Expected target in 0..7")
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        while block := source.read(8 * 1024 * 1024):
+            digest.update(block)
+            size += len(block)
+    return size, digest.hexdigest()
+
+
+async def _measure(path):
+    # Cancellation of to_thread alone does not close an open Windows file handle.
+    reader = asyncio.create_task(asyncio.to_thread(file_digest, path))
+    try:
+        return await asyncio.shield(reader)
+    except asyncio.CancelledError:
+        while not reader.done():
+            with suppress(asyncio.CancelledError, OSError):
+                await asyncio.shield(reader)
+        raise
+
+
+def _publish(source, destination):
+    try:
+        if os.name == "nt":
+            os.rename(source, destination)  # Windows rename fails if destination exists.
+        else:
+            os.link(source, destination)  # POSIX rename would overwrite.
+    except FileExistsError as exc:
+        raise FusionError("OUTPUT_EXISTS", f"Output already exists: {destination}") from exc
 
 
 def path_identity(path):
@@ -220,10 +270,11 @@ class Router:
 
     def export_path(self, filename, suffix, output_path=None, directory=False):
         if output_path:
-            path = Path(output_path).expanduser().resolve()
+            requested = Path(output_path).expanduser()
+            path = requested.parent.resolve() / requested.name
         else:
             path = self.config.output_dir / (filename + "-" + uuid.uuid4().hex[:10] + suffix)
-        require(not path.exists(), "OUTPUT_EXISTS", "Refusing to overwrite an existing output: " + str(path))
+        require(not os.path.lexists(path), "OUTPUT_EXISTS", "Refusing to overwrite an existing output: " + str(path))
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -406,6 +457,7 @@ class Router:
                 raise FusionError("CAPTURE_CHANGED", "The capture file changed on disk; open it again")
             return {"loaded": False, "session": vars(session), "replay_state": "idle",
                 "engine_running": False, "will_reopen_on_query": True}
+        validate_export(name, args)
         selected = await self.require_session(verify_gui_capture=not self._session_verified)
         backend = self.session.backend
         if name == "batch_query":
@@ -495,47 +547,31 @@ class Router:
             require(backend == "gui", "UNSUPPORTED_OPERATION", "The bundled headless v0.3.0 cannot read constant values; explicitly reopen with backend='gui'")
             return await selected.call("inspect_cbuffer_values", {"eid": eid, "stage": args.get("stage", "ps"), **({"slot": args["slot"]} if "slot" in args else {})})
         if name == "export_buffer":
+            if backend != "gui":
+                require(self._headless_supports_prop(selected, "export_buffer", "outputPath"),
+                        "UNSUPPORTED_OPERATION", "This headless engine does not support explicit-destination buffer export; reopen with backend='gui'")
             path = self.export_path("buffer", ".bin", args.get("output_path"))
             if backend == "gui":
                 return await selected.call("export_buffer", {"eid": eid, "rid": args["resource_id"], "dest": str(path), "offset": args.get("offset", 0), "length": args.get("length", 0), "overwrite": False})
-            require(self._headless_supports_prop(selected, "export_buffer", "outputPath"),
-                    "UNSUPPORTED_OPERATION", "This headless engine does not support explicit-destination buffer export; reopen with backend='gui'")
-            result = await selected.call("export_buffer", {
+            return await self._export_file(selected, name, path, ".bin", {
                 "eventId": eid,
                 "resourceId": self._headless_rid(args["resource_id"]),
                 "offset": args.get("offset", 0),
                 "size": args.get("length", 0),
-                "outputPath": str(path),
             })
-            require(path.is_file(), "EXPORT_FAILED", "In-process headless buffer export did not create the output file")
-            return {
-                "path": str(path),
-                "byte_count": path.stat().st_size,
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                "transport": "headless_in_process",
-                "result": result,
-            }
         if name == "export_texture":
             fmt = args.get("format", "PNG")
+            if backend != "gui":
+                require(self._headless_supports_prop(selected, "export_texture", "outputPath"),
+                        "UNSUPPORTED_OPERATION", "This headless engine does not support explicit-destination texture export; use export_render_target or reopen with backend='gui'")
             path = self.export_path("texture", "." + fmt.lower(), args.get("output_path"))
             if backend == "gui":
                 return await selected.call("debug_save_texture", {"eid": eid, "rid": args["resource_id"], "dest": str(path), "format": fmt, "overwrite": False})
-            require(self._headless_supports_prop(selected, "export_texture", "outputPath"),
-                    "UNSUPPORTED_OPERATION", "This headless engine does not support explicit-destination texture export; use export_render_target or reopen with backend='gui'")
-            result = await selected.call("export_texture", {
+            return await self._export_file(selected, name, path, "." + fmt.lower(), {
                 "eventId": eid,
                 "resourceId": self._headless_rid(args["resource_id"]),
                 "format": fmt,
-                "outputPath": str(path),
             })
-            require(path.is_file(), "EXPORT_FAILED", "In-process headless texture export did not create the output file")
-            return {
-                "path": str(path),
-                "byte_count": path.stat().st_size,
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                "transport": "headless_in_process",
-                "result": result,
-            }
         if name == "export_mesh":
             if backend == "gui":
                 path = self.export_path("postvs", "", args.get("output_path"), directory=True)
@@ -584,46 +620,89 @@ class Router:
         text = str(rid)
         return text if text.startswith("ResourceId::") else "ResourceId::" + text
 
-    async def export_render_target(self, selected, event_id, target, output_path):
-        directory = self.export_path("rt", "", output_path, directory=True)
-        directory.mkdir()
-        if self._headless_supports_prop(selected, "export_render_target", "outputDir"):
+    async def _export_file(self, selected, name, path, extension, params):
+        # The engine creates an exclusive sibling and publishes without replacement to
+        # this request-specific name. Only Fusion can publish to the user's final name.
+        staged = path.with_name(".fusion-" + uuid.uuid4().hex + extension)
+        require(not os.path.lexists(staged), "OUTPUT_EXISTS", "Export staging path exists")
+        owned = True
+        try:
             try:
-                await selected.call("export_render_target", {
-                    "eventId": event_id,
-                    "index": target,
-                    "outputDir": str(directory),
-                })
-            except BaseException:
-                try:
-                    directory.rmdir()
-                except OSError:
-                    pass
+                result = await selected.call(name, {**params, "outputPath": str(staged)})
+            except FusionError as exc:
+                if exc.code == "OUTPUT_EXISTS" or "OUTPUT_EXISTS:" in str(exc.details):
+                    owned = False
+                    raise FusionError("OUTPUT_EXISTS", "Export staging path exists") from exc
                 raise
-            files = [file for file in directory.iterdir() if file.is_file()]
-            require(bool(files), "EXPORT_FAILED", "In-process headless export reported success without creating a file")
+            require(staged.is_file() and not staged.is_symlink(), "EXPORT_FAILED", "Missing export file")
+            size, sha = await _measure(staged)
+            declared = result.get("byteSize") if isinstance(result, dict) else None
+            require(type(declared) is int and declared == size == staged.stat().st_size,
+                    "EXPORT_FAILED", "Export byteSize does not match file")
+            require(not params.get("size") or params["size"] == size,
+                    "EXPORT_FAILED", "Export did not return the requested number of bytes")
+            require(name == "export_buffer" or size > 0, "EXPORT_FAILED", "Empty texture")
+            _publish(staged, path)
+            owned = os.name != "nt"
+            return {"path": str(path), "byte_count": size, "sha256": sha,
+                    "transport": "headless_in_process", "result": {**result, "path": str(path)}}
+        except OSError as exc:
+            raise FusionError("EXPORT_FAILED", str(exc)) from exc
+        finally:
+            # HeadlessBackend.call drains/closes its worker on timeout or cancellation.
+            if owned:
+                with suppress(OSError):
+                    staged.unlink(missing_ok=True)
+
+    async def export_render_target(self, selected, event_id, target, output_path):
+        in_process = self._headless_supports_prop(selected, "export_render_target", "outputDir")
+        if not in_process:
+            require(self.config.cli_path.is_file(), "BACKEND_UNAVAILABLE", "Headless CLI not found")
+        directory = self.export_path("rt", "", output_path, directory=True)
+        try:
+            directory.mkdir()
+        except FileExistsError as exc:
+            raise FusionError("OUTPUT_EXISTS", f"Output already exists: {directory}") from exc
+        created = directory.stat()
+        try:
+            if in_process:
+                await selected.call("export_render_target", {
+                    "eventId": event_id, "index": target, "outputDir": str(directory)})
+            else:
+                await self._legacy_rt(directory, event_id, target)
+            file = directory / f"rt_{event_id}_{target}.png"
+            require(file.is_file() and not file.is_symlink(), "EXPORT_FAILED", "Missing render target PNG")
+            size, sha = await _measure(file)
+            require(size > 0, "EXPORT_FAILED", "Empty render target PNG")
             return {
-                "files": [{"path": str(file), "byte_count": file.stat().st_size, "sha256": hashlib.sha256(file.read_bytes()).hexdigest()} for file in files],
-                "transport": "headless_in_process",
-                "note": "Exported in-process using the active headless replay session without reopening the capture.",
+                "files": [{"path": str(file), "byte_count": size, "sha256": sha}],
+                "transport": "headless_in_process" if in_process else "headless_cli_fallback",
+                "note": ("Exported using the active headless replay session." if in_process else
+                         "CLI reopens the capture. Timing includes replay startup."),
             }
-        require(self.config.cli_path.is_file(), "BACKEND_UNAVAILABLE", "Headless CLI not found")
+        except BaseException as exc:
+            with suppress(OSError):
+                if os.path.samestat(created, directory.lstat()):
+                    directory.rmdir()  # Never remove nonempty or pre-existing directories.
+            if isinstance(exc, OSError):
+                raise FusionError("EXPORT_FAILED", str(exc)) from exc
+            raise
+
+    async def _legacy_rt(self, directory, event_id, target):
         process = await asyncio.create_subprocess_exec(str(self.config.cli_path), self.session.path,
             "export-rt", str(target), "-o", str(directory), "-e", str(event_id),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(self.config.cli_path.parent))
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), self.config.timeout)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+            _, stderr = await asyncio.wait_for(process.communicate(), self.config.timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             if process.returncode is None:
-                process.kill()
+                with suppress(ProcessLookupError):
+                    process.kill()
             await process.wait()
-            raise FusionError("EXPORT_TIMEOUT", "One-shot CLI export did not complete")
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise FusionError("EXPORT_TIMEOUT", "One-shot CLI export did not complete") from exc
         require(process.returncode == 0, "EXPORT_FAILED", stderr.decode("utf-8", "replace")[-4000:])
-        files = [file for file in directory.iterdir() if file.is_file()]
-        require(bool(files), "EXPORT_FAILED", "CLI reported success without creating a file")
-        return {"files": [{"path": str(file), "byte_count": file.stat().st_size, "sha256": hashlib.sha256(file.read_bytes()).hexdigest()} for file in files],
-            "transport": "headless_cli_fallback",
-            "note": "CLI reopens the capture; timing includes replay startup. Byte counts were read from actual files."}
 
     async def release_headless_after_call(self):
         selected = self.backends["headless"]

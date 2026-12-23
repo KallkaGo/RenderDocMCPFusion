@@ -7,6 +7,9 @@
   "serverReportedVersion": "1.0.0",
   "capabilities": {
     "openCapture": true,
+    "bufferExport": true,
+    "textureExport": true,
+    "renderTargetExport": true,
     "draws": true,
     "pipelineSummary": true,
     "shaderDisassembly": true,
@@ -25,6 +28,7 @@
     "pipeline contains shaders, render targets, depth target and viewports only",
     "mesh is instance0/view0 post-transform xyz and triangle faces, without UV/normal/w",
     "raw call_backend_tool access to export_texture/export_buffer/export_render_target remains blocked; top-level Fusion export tools run in-process with explicit fresh destination paths",
+    "DDS defaults to all mips and array slices. PNG and HDR select mip and slice zero. Legacy engines without outputPath cannot export buffers or textures. Only legacy RT export without outputDir uses CLI.",
     "list_draws in this release returns empty names and zero drawIndex for the tested D3D12 capture"
   ],
   "unsafeRawTools": [
