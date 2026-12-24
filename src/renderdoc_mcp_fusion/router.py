@@ -44,6 +44,8 @@ BATCH_NATIVE_READONLY_TOOLS = frozenset((
 
 
 def validate_export(name, args):
+    if name in ("export_buffer", "export_texture", "export_render_target", "export_mesh", "export_drawcall", "export_to_unity"):
+        require(type(args.get("compute_hash", False)) is bool, "INVALID_ARGUMENT", "Expected boolean compute_hash")
     if name not in ("export_buffer", "export_texture", "export_render_target"):
         return
     eid = args.get("event_id")
@@ -70,16 +72,20 @@ def file_digest(path):
     return size, digest.hexdigest()
 
 
-async def _measure(path):
+async def _measure(path, compute_hash):
+    if not compute_hash:
+        return path.stat().st_size, None
     # Cancellation of to_thread alone does not close an open Windows file handle.
     reader = asyncio.create_task(asyncio.to_thread(file_digest, path))
     try:
-        return await asyncio.shield(reader)
+        size, sha = await asyncio.shield(reader)
     except asyncio.CancelledError:
         while not reader.done():
             with suppress(asyncio.CancelledError, OSError):
                 await asyncio.shield(reader)
         raise
+    require(size == path.stat().st_size, "EXPORT_FAILED", "Export size changed during hashing")
+    return size, sha
 
 
 def _publish(source, destination):
@@ -546,19 +552,22 @@ class Router:
         if name == "get_cbuffer_data":
             require(backend == "gui", "UNSUPPORTED_OPERATION", "The bundled headless v0.3.0 cannot read constant values; explicitly reopen with backend='gui'")
             return await selected.call("inspect_cbuffer_values", {"eid": eid, "stage": args.get("stage", "ps"), **({"slot": args["slot"]} if "slot" in args else {})})
+        compute_hash = args.get("compute_hash", False)
         if name == "export_buffer":
             if backend != "gui":
                 require(self._headless_supports_prop(selected, "export_buffer", "outputPath"),
                         "UNSUPPORTED_OPERATION", "This headless engine does not support explicit-destination buffer export; reopen with backend='gui'")
             path = self.export_path("buffer", ".bin", args.get("output_path"))
             if backend == "gui":
-                return await selected.call("export_buffer", {"eid": eid, "rid": args["resource_id"], "dest": str(path), "offset": args.get("offset", 0), "length": args.get("length", 0), "overwrite": False})
+                return await selected.call("export_buffer", {"eid": eid, "rid": args["resource_id"], "dest": str(path),
+                    "offset": args.get("offset", 0), "length": args.get("length", 0), "overwrite": False,
+                    "compute_hash": compute_hash})
             return await self._export_file(selected, name, path, ".bin", {
                 "eventId": eid,
                 "resourceId": self._headless_rid(args["resource_id"]),
                 "offset": args.get("offset", 0),
                 "size": args.get("length", 0),
-            })
+            }, compute_hash=compute_hash)
         if name == "export_texture":
             fmt = args.get("format", "PNG")
             if backend != "gui":
@@ -571,17 +580,19 @@ class Router:
                 "eventId": eid,
                 "resourceId": self._headless_rid(args["resource_id"]),
                 "format": fmt,
-            })
+            }, compute_hash=compute_hash)
         if name == "export_mesh":
             if backend == "gui":
                 path = self.export_path("postvs", "", args.get("output_path"), directory=True)
-                return await selected.call("export_postvs", {"eid": eid, "dest": str(path)})
+                return await selected.call("export_postvs", {"eid": eid, "dest": str(path), "compute_hash": compute_hash})
+            require(not compute_hash, "UNSUPPORTED_OPERATION", "compute_hash for export_mesh requires GUI replay")
             path = self.export_path("postvs", ".obj", args.get("output_path"))
             result = await selected.call("export_mesh", {"eventId": eid, "stage": "vs-out", "format": "obj", "outputPath": str(path)})
             return {"result": result, "semantics": "post-transform xyz/triangles only; no UV, normal, skeleton or original model coordinates"}
         if name == "export_render_target":
             require(backend == "headless", "UNSUPPORTED_OPERATION", "GUI: use get_bindings then export_texture with the desired output resource ID")
-            return await self.export_render_target(selected, eid, args.get("target", 0), args.get("output_path"))
+            return await self.export_render_target(selected, eid, args.get("target", 0), args.get("output_path"),
+                                                   compute_hash=compute_hash)
         if name == "call_backend_tool":
             native, params = args["tool_name"], dict(args.get("arguments", {}))
             catalog = (await self.raw_tools())["tools"]
@@ -620,7 +631,7 @@ class Router:
         text = str(rid)
         return text if text.startswith("ResourceId::") else "ResourceId::" + text
 
-    async def _export_file(self, selected, name, path, extension, params):
+    async def _export_file(self, selected, name, path, extension, params, *, compute_hash):
         # The engine creates an exclusive sibling and publishes without replacement to
         # this request-specific name. Only Fusion can publish to the user's final name.
         staged = path.with_name(".fusion-" + uuid.uuid4().hex + extension)
@@ -635,9 +646,9 @@ class Router:
                     raise FusionError("OUTPUT_EXISTS", "Export staging path exists") from exc
                 raise
             require(staged.is_file() and not staged.is_symlink(), "EXPORT_FAILED", "Missing export file")
-            size, sha = await _measure(staged)
+            size, sha = await _measure(staged, compute_hash)
             declared = result.get("byteSize") if isinstance(result, dict) else None
-            require(type(declared) is int and declared == size == staged.stat().st_size,
+            require(type(declared) is int and declared == size,
                     "EXPORT_FAILED", "Export byteSize does not match file")
             require(not params.get("size") or params["size"] == size,
                     "EXPORT_FAILED", "Export did not return the requested number of bytes")
@@ -654,7 +665,7 @@ class Router:
                 with suppress(OSError):
                     staged.unlink(missing_ok=True)
 
-    async def export_render_target(self, selected, event_id, target, output_path):
+    async def export_render_target(self, selected, event_id, target, output_path, *, compute_hash=False):
         in_process = self._headless_supports_prop(selected, "export_render_target", "outputDir")
         if not in_process:
             require(self.config.cli_path.is_file(), "BACKEND_UNAVAILABLE", "Headless CLI not found")
@@ -672,7 +683,7 @@ class Router:
                 await self._legacy_rt(directory, event_id, target)
             file = directory / f"rt_{event_id}_{target}.png"
             require(file.is_file() and not file.is_symlink(), "EXPORT_FAILED", "Missing render target PNG")
-            size, sha = await _measure(file)
+            size, sha = await _measure(file, compute_hash)
             require(size > 0, "EXPORT_FAILED", "Empty render target PNG")
             return {
                 "files": [{"path": str(file), "byte_count": size, "sha256": sha}],

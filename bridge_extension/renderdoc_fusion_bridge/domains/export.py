@@ -7,6 +7,13 @@ import hashlib
 import renderdoc as rd
 
 
+def export_hash_requested(params):
+    value = params.get("compute_hash", False)
+    if type(value) is not bool:
+        raise ValueError("compute_hash must be a boolean")
+    return value
+
+
 class ExportServiceMixin:
     def export_texture_raw(self, params):
         """Export native replay bytes for one explicit subresource; no image remap."""
@@ -15,6 +22,7 @@ class ExportServiceMixin:
         def collect(controller):
             temporary = None
             try:
+                compute_hash = export_hash_requested(params)
                 if params.get("eid") is None or not params.get("dest"):
                     raise ValueError("eid and explicit dest are required")
                 eid = int(params["eid"])
@@ -44,7 +52,8 @@ class ExportServiceMixin:
                 result.update(path=path, eid=eid, rid=str(texture.resourceId), mip=mip, slice=layer, sample=sample,
                               width=max(1, int(texture.width) >> mip), height=max(1, int(texture.height) >> mip),
                               depth=max(1, int(texture.depth) >> mip), format=texture.format.Name(),
-                              bytes=len(data), sha256=hashlib.sha256(data).hexdigest(), complete=True)
+                              bytes=len(data), sha256=hashlib.sha256(data).hexdigest() if compute_hash else None,
+                              complete=True)
             except Exception as exc:
                 result["error"] = str(exc)
             finally:
@@ -62,6 +71,7 @@ class ExportServiceMixin:
         def collect(controller):
             temporary = None
             try:
+                compute_hash = export_hash_requested(params)
                 rid = params.get("rid")
                 dest = params.get("dest")
                 if rid is None or not dest:
@@ -89,7 +99,7 @@ class ExportServiceMixin:
                     raise ValueError("Export destination already exists")
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 descriptor, temporary = tempfile.mkstemp(prefix=".buffer-export-", suffix=".partial", dir=os.path.dirname(path))
-                digest = hashlib.sha256()
+                digest = hashlib.sha256() if compute_hash else None
                 written = 0
                 with os.fdopen(descriptor, "wb") as stream:
                     for position in range(0, length, 8 * 1024 * 1024):
@@ -98,7 +108,8 @@ class ExportServiceMixin:
                         if len(data) != requested:
                             raise ValueError("Replay returned an incomplete buffer range")
                         stream.write(data)
-                        digest.update(data)
+                        if digest is not None:
+                            digest.update(data)
                         written += len(data)
                 if written != length:
                     raise ValueError("Buffer export extent mismatch")
@@ -108,7 +119,7 @@ class ExportServiceMixin:
                 temporary = None
                 result.update({"path": path, "rid": str(resolved), "eid": eid,
                                "offset": offset, "bytes": written, "resource_bytes": size,
-                               "sha256": digest.hexdigest(), "complete": True})
+                               "sha256": digest.hexdigest() if digest is not None else None, "complete": True})
             except Exception as exc:
                 result["error"] = str(exc)
             finally:

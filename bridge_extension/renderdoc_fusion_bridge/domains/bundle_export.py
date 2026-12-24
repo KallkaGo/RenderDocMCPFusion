@@ -16,6 +16,7 @@ import tempfile
 
 import renderdoc as rd
 
+from .export import export_hash_requested
 from .inventory import binding_location, _plain
 
 
@@ -169,6 +170,7 @@ class BundleExportServiceMixin:
             return self._no_capture()
         result = None
         try:
+            compute_hash = export_hash_requested(params)
             if params.get("eid") is None or not params.get("dest"):
                 return self._bundle_reply(error="eid and explicit dest directory are required", code="missing_args")
             eid = int(params["eid"])
@@ -253,7 +255,8 @@ class BundleExportServiceMixin:
             manifest = self._bundle_child(root, "manifest.json")
             result["manifest"] = manifest
             result["files"].append(manifest)
-            result["assets"] = [self._bundle_asset_record(root, path) for path in result["files"] if path != manifest]
+            result["assets"] = [self._bundle_asset_record(root, path, compute_hash)
+                                for path in result["files"] if path != manifest]
             self._bundle_write(root, "manifest.json", json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
             return self._bundle_reply(result)
         except Exception as exc:
@@ -261,15 +264,17 @@ class BundleExportServiceMixin:
             return self._bundle_reply(result, exc)
 
     @staticmethod
-    def _bundle_asset_record(root, path):
+    def _bundle_asset_record(root, path, compute_hash):
+        relative = os.path.relpath(path, root).replace("\\", "/")
+        if not compute_hash:
+            return {"path": relative, "bytes": os.path.getsize(path), "sha256": None}
         digest = hashlib.sha256()
         length = 0
         with open(path, "rb") as stream:
             for content in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(content)
                 length += len(content)
-        return {"path": os.path.relpath(path, root).replace("\\", "/"),
-                "bytes": length, "sha256": digest.hexdigest()}
+        return {"path": relative, "bytes": length, "sha256": digest.hexdigest()}
 
     def _bundle_postvs_mesh(self, eid, path):
         """Decode a supported replay POSITION stream, with explicit preview scope."""

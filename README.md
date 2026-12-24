@@ -296,6 +296,23 @@ GUI 专用调用在 headless 捕获句柄上会返回 `UNSUPPORTED_OPERATION`。
 {"capture_id":"当前连接的捕获句柄","eid_min":120,"eid_max":120,"include_diff":true,"max_pixels":4194304}
 ```
 
+以下导出默认保留文件路径和字节数，`sha256` 为 `null`。需要文件指纹的调用方请显式传入 `"compute_hash": true`。
+
+| 导出 | 指纹位置 |
+| --- | --- |
+| 两种后端的 `export_buffer`、Headless 的 `export_texture` | 文件记录的 `sha256` |
+| Headless 的 `export_render_target` | `files[0].sha256` |
+| GUI 的 `export_drawcall`、`export_to_unity` | `manifest.json` 的 `assets[].sha256`，默认不为计算摘要重新读取各文件 |
+| GUI 的 `export_mesh`（Post-VS） | `manifest.json` 的 `buffers[].sha256` |
+
+GUI 桥接的原始纹理接口 `export_texture_raw` 也支持该开关。它与导出 PNG、HDR 或 DDS 的 GUI `export_texture` 不同。Headless 的 OBJ 网格导出不支持计算指纹。
+
+例如，导出缓冲并计算文件的 SHA-256：
+
+```json
+{"capture_id":"当前连接的捕获句柄","event_id":120,"resource_id":"ResourceId::30588","compute_hash":true}
+```
+
 调用 `export_to_unity`，将一个绘制导出到新目录：
 
 ```json

@@ -19,6 +19,8 @@ PAGE = {"offset": UINT, "limit": field("integer", minimum=1, maximum=1000, defau
 SUBRESOURCE = {"mip": UINT, "slice_index": UINT, "sample": UINT}
 CAST = {"type_cast": field("string", enum=["Typeless", "Float", "UNorm", "SNorm", "UInt", "SInt", "Depth", "UNormSRGB"], default="Typeless")}
 RESOURCE_EVENT = {"eid": EID, "rid": RID}
+COMPUTE_HASH = field("boolean", default=False, description=(
+    "Compute SHA-256 for each exported file. By default sha256 is null."))
 XY = {"x": UINT, "y": UINT}
 RANGE = {"eid_min": EID, "eid_max": EID}
 SEARCH = {**RANGE, "after_eid": UINT, "limit": field("integer", minimum=1, maximum=256, default=64)}
@@ -53,8 +55,8 @@ DEFINITIONS = [
     ("find_draws_by_resource", "find_draws_by_resource", "Find actual draw events from resource usage.", schema({**SEARCH, "rid": RID, "usage": field("string")}, ["rid"])),
     ("find_draws_by_texture", "find_draws_by_texture", "Find actual draw events that use a texture.", schema({**SEARCH, "rid": RID, "usage": field("string")}, ["rid"])),
     ("debug_vulkan_bindings", "debug_vulkan_bindings", "Inspect Vulkan descriptor binding evidence at an explicit event.", schema({"eid": EID, "stage": STAGE, "limit": field("integer", minimum=1, maximum=256, default=64)}, ["eid"])),
-    ("export_drawcall", "export_drawcall", "Export shaders, textures, pipeline and mesh to a fresh bundle. The manifest reports partial failures.", schema({"eid": EID, "dest": field("string")}, ["eid"])),
-    ("export_to_unity", "export_to_unity", "Export a Unity import bundle with OBJ, textures and an import script. This does not recover the original material or rig.", schema({"eid": EID, "dest": field("string")}, ["eid"])),
+    ("export_drawcall", "export_drawcall", "Export shaders, textures, pipeline and mesh to a fresh bundle. The manifest reports partial failures.", schema({"eid": EID, "dest": field("string"), "compute_hash": COMPUTE_HASH}, ["eid"])),
+    ("export_to_unity", "export_to_unity", "Export a Unity import bundle with OBJ, textures and an import script. This does not recover the original material or rig.", schema({"eid": EID, "dest": field("string"), "compute_hash": COMPUTE_HASH}, ["eid"])),
 ]
 for _public, _native, _description, _spec in DEFINITIONS:
     if _native in {"pick_pixel", "get_texture_minmax", "pixel_history"}:

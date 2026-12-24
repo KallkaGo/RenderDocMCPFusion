@@ -35,6 +35,12 @@ decision; the bridge does not fall back to a different backend.
 | `export_texture_raw` | `rid`, `eid`, `dest`, `mip=0`, `slice=0`, `sample=0`, `overwrite=false` |
 | `export_postvs` | `eid`, `dest` fresh directory, `first_instance=0`, `instance_count=1`, `view=0`, `max_bytes=536870912` |
 | `inspect_mesh` / `export_mesh` | `eid`; export also has `dest`, `overwrite=false`; OBJ supports VSIn TriangleList base geometry |
+| `export_drawcall` / `export_to_unity` | `eid`, `dest` fresh directory |
+
+`export_buffer`, `export_texture_raw`, `export_postvs`, `export_drawcall` and
+`export_to_unity` accept a boolean `compute_hash` (default `false`). File records
+retain their byte counts and return `sha256: null` unless requested. For Post-VS
+see `manifest.json` → `buffers`; for draw and Unity bundles see `assets`.
 
 For an owned GUI process, run `qrenderdoc --python bridge_extension/bootstrap.py`
 using normal process tools. The script never launches a GUI itself. Set

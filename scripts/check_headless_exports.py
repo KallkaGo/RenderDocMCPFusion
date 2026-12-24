@@ -60,6 +60,20 @@ class MockExports(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((event["minimum"], event["maximum"]), (1, 2**32 - 1))
         self.assertNotIn("maximum", specs["get_pipeline_state"]["properties"]["event_id"])
 
+    async def test_compute_hash_is_optional_boolean(self):
+        specs = {name: schema for name, _, schema in SPECS}
+        for tool in (BUFFER, TEXTURE, RT, "export_mesh", "export_drawcall", "export_to_unity"):
+            option = specs[tool]["properties"]["compute_hash"]
+            self.assertEqual(option["type"], "boolean")
+            self.assertIs(option["default"], False)
+            self.assertNotIn("compute_hash", specs[tool]["required"])
+            for value in (None, 0, 1, "false"):
+                await self.reject(self.router.dispatch(tool, dict(
+                    event_id=11, resource_id="102", compute_hash=value)), "INVALID_ARGUMENT")
+        self.router.require_session.assert_not_awaited()
+        await self.reject(self.router.dispatch("export_mesh", dict(
+            event_id=11, compute_hash=True)), "UNSUPPORTED_OPERATION")
+
     async def test_buffer_size_mismatch_and_retry(self):
         args = dict(resource_id="102", event_id=11, length=16, output_path=str(self.out))
         for actual, declared in [(4, 4), (4, 16), (16, None), (16, 4), (16, 16)]:
@@ -71,6 +85,7 @@ class MockExports(unittest.IsolatedAsyncioTestCase):
             call = self.router.dispatch(BUFFER, args)
             if actual == declared == 16:
                 result = await call
+                self.assertIsNone(result["sha256"])
                 self.assertEqual(result["path"], result["result"]["path"])
                 self.assertEqual(self.out.read_bytes(), b"x" * actual)
             else:
@@ -118,7 +133,12 @@ class MockExports(unittest.IsolatedAsyncioTestCase):
             (Path(args[args.index("-o") + 1]) / "rt_11_0.png").write_bytes(b"PNG")
             return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
         with patch.object(asyncio, "create_subprocess_exec", spawn):
-            self.assertEqual((await self.rt())["transport"], "headless_cli_fallback")
+            result = await self.rt()
+            self.assertEqual(result["transport"], "headless_cli_fallback")
+            self.assertIsNone(result["files"][0]["sha256"])
+            hashed = await self.router.dispatch(RT, dict(
+                event_id=11, compute_hash=True, output_path=str(self.dir / "hashed")))
+            self.assertEqual(hashed["files"][0]["sha256"], digest(b"PNG"))
 
     def rt(self):
         return self.router.export_render_target(self.backend, 11, 0, str(self.out))
@@ -251,6 +271,19 @@ class ReplayExports(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data, expected)
         return data
 
+    async def test_skip_hash(self):
+        cid = await self.open(FIXTURE)
+        with patch.object(gateway, "file_digest", side_effect=AssertionError("unexpected file readback")):
+            for tool in (BUFFER, TEXTURE, RT):
+                for options in ({}, {"compute_hash": False}):
+                    path = self.dir / (tool + ("-off" if options else "-default"))
+                    result = await self.export(cid, tool, path, **options)
+                    row = result["files"][0] if tool == RT else result
+                    file = path / "rt_11_0.png" if tool == RT else path
+                    self.assertIsNone(row["sha256"])
+                    self.assertEqual(row["byte_count"], file.stat().st_size)
+                    self.assertGreater(row["byte_count"], 0)
+
     async def test_persistent(self):
         await self.exercise("persistent")
 
@@ -267,12 +300,12 @@ class ReplayExports(unittest.IsolatedAsyncioTestCase):
         textures = (await self.call(cid, "get_textures"))["items"]
         self.assertTrue(any(t["resourceId"] == "ResourceId::97" for t in textures))
         path = self.dir / "完整 buffer.bin"
-        ref = await self.export(cid, BUFFER, path)
+        ref = await self.export(cid, BUFFER, path, compute_hash=True)
         data = self.verify(ref, path)
         self.assertEqual(len(data), 1216)
         print(mode, "event=11", ref, flush=True)
         folder = self.dir / "渲染 目标"
-        rt = await self.export(cid, RT, folder)
+        rt = await self.export(cid, RT, folder, compute_hash=True)
         png = folder / "rt_11_0.png"
         self.verify(rt, png)
         print(mode, rt, flush=True)
@@ -281,7 +314,7 @@ class ReplayExports(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(image.size, (500, 500))
         for fmt in ("PNG", "HDR", "DDS"):
             path = self.dir / ("测试 texture." + fmt.lower())
-            image_data = self.verify(await self.export(cid, TEXTURE, path, format=fmt), path)
+            image_data = self.verify(await self.export(cid, TEXTURE, path, format=fmt, compute_hash=True), path)
             if fmt == "HDR":
                 check_hdr(self, image_data, 256, 256)
             else:
@@ -290,7 +323,7 @@ class ReplayExports(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(image.size, (256, 256))
         for offset in (1214, 1216):
             path = self.dir / str(offset)
-            self.verify(await self.export(cid, BUFFER, path, offset=offset), path, data[offset:])
+            self.verify(await self.export(cid, BUFFER, path, offset=offset, compute_hash=True), path, data[offset:])
         for args in [dict(offset=1214, length=4), dict(offset=1217), dict(resource_id="0", length=16),
                      dict(resource_id="97"), dict(offset=2**64), dict(length=-1)]:
             with self.assertRaises(FusionError):
@@ -316,7 +349,7 @@ class ReplayExports(unittest.IsolatedAsyncioTestCase):
         for tool, requests in [(BUFFER, [dict(length=2), dict(length=4)]),
                                (TEXTURE, [dict(format="PNG"), dict(format="DDS")])]:
             paths = [self.dir / (tool + str(i)) for i in range(2)]
-            results = await asyncio.gather(*(self.export(cid, tool, path, **args)
+            results = await asyncio.gather(*(self.export(cid, tool, path, compute_hash=True, **args)
                 for cid, path, args in zip((a, b), paths, requests)))
             refs = [self.verify(result, path) for result, path in zip(results, paths)]
             self.assertNotEqual(refs[0], refs[1])
@@ -330,7 +363,7 @@ class ReplayExports(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(marker.read_bytes(), b"existing")
             for i in range(20):
                 path = self.dir / f"{tool}-race-{i}"
-                pair = await asyncio.gather(*(self.export(cid, tool, path, **args)
+                pair = await asyncio.gather(*(self.export(cid, tool, path, compute_hash=True, **args)
                     for cid, args in zip((a, b), requests)), return_exceptions=True)
                 self.assertEqual(sum(isinstance(r, dict) for r in pair), 1, pair)
                 winner = 0 if isinstance(pair[0], dict) else 1
@@ -347,7 +380,7 @@ class ReplayExports(unittest.IsolatedAsyncioTestCase):
                 raise TimeoutError("Query could not run during digest")
             return real_digest(file)
         with patch.object(gateway, "file_digest", slow):
-            pending = asyncio.create_task(self.export(a, BUFFER, self.dir / "slow"))
+            pending = asyncio.create_task(self.export(a, BUFFER, self.dir / "slow", compute_hash=True))
             try:
                 self.assertTrue(await asyncio.to_thread(started.wait, 5))
                 before = asyncio.get_running_loop().time()

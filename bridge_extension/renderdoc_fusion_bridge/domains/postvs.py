@@ -4,6 +4,7 @@ import json
 import math
 import os
 import renderdoc as rd
+from .export import export_hash_requested
 from .inventory import _plain
 
 
@@ -23,6 +24,7 @@ class PostVSExportServiceMixin:
             return self._no_capture()
         result = {"complete": False, "error": None}
         try:
+            compute_hash = export_hash_requested(params)
             eid = int(params["eid"])
             first = int(params.get("first_instance", 0))
             count = int(params.get("instance_count", 1))
@@ -84,7 +86,7 @@ class PostVSExportServiceMixin:
                                 stream.write(data)
                             saved[key] = filename
                             manifest["buffers"].append({"rid": key, "file": filename,
-                                "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+                                "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest() if compute_hash else None})
                             total += len(data)
                         record["files"][role] = saved[key]
                     manifest["instances"].append(record)
