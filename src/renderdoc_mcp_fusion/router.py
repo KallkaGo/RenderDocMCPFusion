@@ -14,10 +14,11 @@ from .artifacts import Artifacts
 from .errors import BackendTransportError, FusionError, require
 from .gui import GuiBackend
 from .headless import HeadlessBackend
-from .extended_api import GUI_EXTRA_SCHEMAS, PARAM_NAMES, PUBLIC_TO_NATIVE, dispatch_extended
+from .extended_api import GUI_EXTRA_SCHEMAS, P3_FEATURES, PARAM_NAMES, PUBLIC_TO_NATIVE, VIEW, dispatch_extended
 
 
 BATCH_READONLY_TOOLS = frozenset((
+    "get_descriptor_access",
     "list_draws", "get_frame_summary", "get_draw_call_details", "get_pipeline_state",
     "get_shader_info", "get_bindings", "get_cbuffer_data", "get_textures", "get_buffers",
     "get_resources", "get_texture_info", "get_texture_data", "get_buffer_contents",
@@ -27,6 +28,7 @@ BATCH_READONLY_TOOLS = frozenset((
     "debug_vulkan_bindings", "call_backend_tool",
 ))
 BATCH_NATIVE_READONLY_TOOLS = frozenset((
+    "get_descriptor_access",
     "list_passes", "list_events", "list_draws", "get_resource_usage", "get_resource_info",
     "get_log", "get_stats", "get_pass_info", "get_draw_info", "get_pipeline_state",
     "get_bindings", "get_shader", "list_shaders", "search_shaders", "list_resources",
@@ -124,6 +126,8 @@ class Router:
         self.config = config
         self.backends = {"headless": headless or HeadlessBackend(config), "gui": gui or GuiBackend(config)}
         self.session = None
+        self.features = set()
+        self.replay_epoch = None
         self.artifacts = Artifacts(config.output_dir, config.inline_bytes)
         self.lock = asyncio.Lock()
         # A client may initialize this server without ever opening a capture.
@@ -237,7 +241,12 @@ class Router:
             require(isinstance(result, dict) and not result.get("error"), "OPEN_FAILED", "Headless did not confirm opening the capture")
         stat = path.stat()
         self.session = CaptureSession(uuid.uuid4().hex, backend, selected.epoch, str(path), stat.st_size, stat.st_mtime_ns)
-        return {"session": vars(self.session), "capabilities": self.capabilities(backend), "result": result}
+        self.features = set(body.get("features", [])) if backend == "gui" else set()
+        self.replay_epoch = body.get("replay_epoch") if backend == "gui" else None
+        opened = {"session": vars(self.session), "capabilities": self.capabilities(backend), "result": result}
+        if self.features:
+            opened.update(features=sorted(self.features), replay_epoch=self.replay_epoch)
+        return opened
 
     async def require_session(self, *, reopen_headless=True, verify_gui_capture=True):
         require(self.session is not None, "NO_CAPTURE", "Open a capture first")
@@ -269,6 +278,7 @@ class Router:
         if session.backend == "gui" and verify_gui_capture:
             status = await selected.call("get_capture_status", {})
             body = status["data"]
+            self.replay_epoch = body.get("replay_epoch")
             if not body.get("loaded") or path_identity(body.get("path", "")) != path_identity(session.path):
                 self.session = None
                 raise FusionError("CAPTURE_CHANGED", "The GUI changed capture; open the intended capture again")
@@ -300,8 +310,16 @@ class Router:
         return {"backend": backend, "tools": list(tools.values()), "blocked_tools": sorted(HEADLESS_BLOCKED) if backend == "headless" else [],
             "note": "Native parameters and native result shapes; capture lifetime is managed by Fusion open_capture."}
 
-    @staticmethod
-    def _binding_args(args, backend):
+    def _check_features(self, name, args, backend):
+        feature = P3_FEATURES.get(name)
+        if not feature and name == "get_bindings" and VIEW.keys() & args.keys():
+            feature = "views_v1"
+        if feature:
+            require(backend == "gui" and feature in self.features, "UNSUPPORTED_OPERATION",
+                    f"{feature} requires an updated GUI bridge")
+
+    def _binding_args(self, args, backend):
+        self._check_features("get_bindings", args, backend)
         require("event_id" in args, "INVALID_ARGUMENT", "event_id is required")
         if "texture_stages" in args:
             require(backend == "gui", "UNSUPPORTED_OPERATION", "texture_stages requires a GUI replay")
@@ -309,20 +327,21 @@ class Router:
         if backend != "gui":
             return {"eventId": args["event_id"]}
         params = {"eid": args["event_id"], "include_shader_code": False}
+        params.update({k: args[k] for k in VIEW if k in args})
         if "texture_stages" in args:
             params["texture_stages"] = args["texture_stages"]
         return params
 
     def _gui_native_for_batch(self, tool, qa):
         """Translate a read-only top-level tool to a native GUI bridge call, or None."""
-        if tool == "call_backend_tool" and qa["tool_name"] == "inspect_texture_usage":
+        if tool == "call_backend_tool" and qa["tool_name"] in ("inspect_texture_usage", "get_descriptor_access"):
             # Do not bypass the native schema when skipping the per-item dispatcher.
             import jsonschema
             params = qa.get("arguments", {})
-            spec = GUI_EXTRA_SCHEMAS["inspect_texture_usage"]
+            spec = GUI_EXTRA_SCHEMAS[qa["tool_name"]]
             if not jsonschema.Draft202012Validator(spec).is_valid(params):
                 return None
-            return "inspect_texture_usage", params, None
+            return qa["tool_name"], params, None
         reverse_names = {value: key for key, value in PARAM_NAMES.items()}
         if tool == "list_draws":
             params = {"q": qa.get("filter", ""), "limit": qa.get("limit", 100)}
@@ -369,13 +388,24 @@ class Router:
         for idx, query in enumerate(queries):
             require(isinstance(query, dict), "INVALID_ARGUMENT", f"query[{idx}] must be an object")
             tool = query.get("tool")
-            qa = dict(query.get("arguments") or {})
             require(isinstance(tool, str) and tool in BATCH_READONLY_TOOLS and tool != "batch_query",
                     "INVALID_ARGUMENT", f"batch_query rejects non-readonly or recursive tool: {tool}")
+            require(isinstance(query.get("arguments", {}), dict), "INVALID_ARGUMENT", "Expected object arguments")
+            qa = dict(query.get("arguments") or {})
+            require("retain" not in qa, "INVALID_ARGUMENT", "Snapshot retention is top-level only")
+            self._check_features(tool, qa, backend)
+            if tool == "get_descriptor_access":
+                import jsonschema
+                params = {
+                    {"event_id": "eid", "resource_id": "rid"}.get(k, k): v for k, v in qa.items()}
+                require(jsonschema.Draft202012Validator(GUI_EXTRA_SCHEMAS["get_descriptor_access"]).is_valid(params),
+                        "INVALID_ARGUMENT", "Invalid descriptor batch item")
             if tool == "call_backend_tool":
                 native_name = qa.get("tool_name")
                 require(isinstance(native_name, str) and native_name in BATCH_NATIVE_READONLY_TOOLS,
                         "INVALID_ARGUMENT", f"batch_query rejects native tool: {native_name}")
+                if native_name == "get_descriptor_access":
+                    self._check_features(native_name, {}, backend)
             validated.append((idx, tool, qa))
 
         # Single-TCP-round-trip fast path on new GUI bridge when all sub-queries map cleanly.
@@ -490,6 +520,7 @@ class Router:
             return await self._dispatch_batch(selected, backend, args)
         eid = args.get("event_id")
         if name in PUBLIC_TO_NATIVE:
+            self._check_features(name, args, backend)
             return await dispatch_extended(self, selected, name, args)
         if name == "get_capture_status":
             return {"session": vars(self.session), "capture": await selected.call("get_capture_status" if backend == "gui" else "get_capture_info", {})}
@@ -613,6 +644,8 @@ class Router:
                                                    compute_hash=compute_hash)
         if name == "call_backend_tool":
             native, params = args["tool_name"], dict(args.get("arguments", {}))
+            if native in P3_FEATURES:
+                self._check_features(native, params, backend)
             catalog = (await self.raw_tools())["tools"]
             allowed = {tool["name"]: tool for tool in catalog}
             require(native in allowed, "UNSUPPORTED_TOOL", "Native tool is not in this session's allowed catalog")
@@ -749,7 +782,20 @@ class Router:
             selected.suspended = True
             session.epoch = selected.epoch
 
-    async def execute(self, name, arguments, *, session_verified=False):
+    def _note_epoch(self, name, value):
+        if name == "batch_query":
+            for item in value["items"]:
+                if item["ok"]:
+                    self._note_epoch(item["tool"], item["data"])
+        elif name in P3_FEATURES or name in {"get_bindings", "get_capture_status", "call_backend_tool"}:
+            inner = value.get("result", value) if name == "get_bindings" else value
+            if name == "get_capture_status":
+                inner = value.get("capture", {})
+            data = inner.get("data") if isinstance(inner, dict) else None
+            if isinstance(data, dict) and "replay_epoch" in data:
+                self.replay_epoch = data["replay_epoch"]
+
+    async def execute(self, name, arguments, *, session_verified=False, retain=False):
         async with self.lock:
             started = time.perf_counter()
             try:
@@ -758,10 +804,15 @@ class Router:
                 else:
                     self.backends["gui"]._expected_capture_path = None
                 self._session_verified = session_verified
+                if retain:
+                    arguments = dict(arguments, view="full")
+                    arguments.pop("fields", None)
                 value = await self.dispatch(name, arguments)
+                if self.session and self.session.backend == "gui":
+                    self._note_epoch(name, value)
                 await self.release_headless_after_call()
                 bound_started = time.perf_counter()
-                bounded, meta = self.artifacts.bound_result(value)
+                bounded, meta = (value, {}) if retain else self.artifacts.bound_result(value)
                 if os.environ.get("RENDERDOC_FUSION_PROFILE") == "1":
                     now = time.perf_counter()
                     bound_ms = (now - bound_started) * 1000

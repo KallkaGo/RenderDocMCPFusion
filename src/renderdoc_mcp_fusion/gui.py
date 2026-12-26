@@ -344,7 +344,7 @@ class GuiBackend:
                 pass
             raise
         except self._error_type as exc:
-            if name == "search_shaders" and str(exc).startswith("method_not_found:"):
+            if name in {"search_shaders", "probe_pixels", "diagnose_draw", "get_descriptor_access"} and str(exc).startswith("method_not_found:"):
                 raise FusionError("UNSUPPORTED_OPERATION",
                     "This GUI window has an older bridge. Open a new window with the updated Fusion bridge.") from exc
             self.epoch += 1
@@ -364,6 +364,10 @@ class GuiBackend:
                 self.epoch += 1
                 self.window_id = None
                 raise FusionError("SESSION_LOST", "Native replay failed; open the capture again in a new GUI window", result.get("err"))
+            error = result.get("err") or {}
+            if error.get("code") in {"STALE_EVIDENCE", "TARGET_MISMATCH", "invalid_params"}:
+                code = error["code"] if error["code"] != "invalid_params" else "INVALID_ARGUMENT"
+                raise FusionError(code, error.get("msg") or "Invalid query", error)
             raise FusionError("BACKEND_ERROR", "GUI bridge rejected the operation", result.get("err"))
         # Preserve upstream cap/truncation and state-limit metadata.
         return result

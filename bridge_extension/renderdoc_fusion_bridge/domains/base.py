@@ -2,9 +2,11 @@
 
 import sys
 import os
+import uuid
 
 from .shader_index import ShaderIndex
 from .usage_index import UsageIndex
+from .pixel_history_index import PixelHistoryIndex
 
 def _rid_key(value):
     text = str(value)
@@ -19,7 +21,8 @@ class BridgeService:
         self.ctx = ctx
         self._capture_cache = {"action_index": {}, "valid_eids": set(), "marker_paths": {},
                               "parent_marker": {}, "root_marker": {}, "shader_index": ShaderIndex(),
-                              "usage_index": UsageIndex(), "resources_by_rid": {},
+                              "usage_index": UsageIndex(), "pixel_history": PixelHistoryIndex(),
+                              "resources_by_rid": {},
                               "resource_names": {}, "textures": [], "textures_by_rid": {},
                               "buffers": [], "buffers_by_rid": {}}
         self._resources_ready = False
@@ -27,6 +30,7 @@ class BridgeService:
         self._replay_seeks = 0
         self._replay_dirty = True
         self._cached_capture_key = None
+        self._replay_epoch = None
         self._fatal_callback = None
 
     def _ensure_capture_cache(self):
@@ -34,6 +38,8 @@ class BridgeService:
         if key is None or key != self._cached_capture_key:
             self.invalidate_capture_cache()
             self._cached_capture_key = key
+            if key is not None and key[-1] is not None:
+                self._replay_epoch = uuid.uuid4().hex
         return self._capture_cache
 
     def _capture_key(self):
@@ -48,6 +54,8 @@ class BridgeService:
             return None
 
     def invalidate_capture_cache(self):
+        self._cached_capture_key = None
+        self._replay_epoch = None
         for key, value in self._capture_cache.items():
             if hasattr(value, "clear"):
                 value.clear()

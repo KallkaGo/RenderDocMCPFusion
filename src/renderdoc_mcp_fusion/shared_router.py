@@ -12,6 +12,7 @@ from .errors import BackendTransportError, FusionError, require
 from .gui import recoverable_windows
 from .router import Router, path_identity, validate_export
 from .extended_api import PUBLIC_TO_NATIVE, list_capture_files
+from .result_views import MODULES, Snapshots, project, validate_view
 
 
 CAPTURE_TOOLS = {
@@ -19,7 +20,7 @@ CAPTURE_TOOLS = {
     "get_pipeline_state", "get_shader_info", "get_bindings", "get_cbuffer_data",
     "export_buffer", "export_texture", "export_mesh", "export_render_target",
     "call_backend_tool", "release_capture",
-    "batch_query",
+    "batch_query", "read_result",
 }
 CAPTURE_TOOLS.update(PUBLIC_TO_NATIVE)
 METADATA_TOOLS = {"get_backend_status", "get_capture_status", "list_backend_tools"}
@@ -37,6 +38,7 @@ class _Entry:
     pending: int = 0
     retired: bool = False
     failure: str = None
+    replay_epoch: str = None
     handles: dict = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -52,6 +54,8 @@ class SharedRouter:
         self.keep_alive = keep_alive
         self.entries = {}
         self.handles = {}
+        self.snapshots = Snapshots(clock)
+        self._retaining = set()
         self._invalid_handles = {}
         self._windows = {}
         self._last_work = clock()
@@ -99,9 +103,48 @@ class SharedRouter:
         return key, recipe, fingerprint
 
     def _remember_invalid(self, capture_id, owner, code):
+        self.snapshots.discard(handle=capture_id)
         self._invalid_handles[capture_id] = (owner, code)
         while len(self._invalid_handles) > 256:
             self._invalid_handles.pop(next(iter(self._invalid_handles)))
+
+    def disconnect(self, caller):
+        self.snapshots.discard(caller=caller)
+        # A query already awaiting the GUI must not repopulate these references.
+        self._retaining = {key for key in self._retaining if key[0] != caller}
+
+    def _sync_epoch(self, entry):
+        epoch = getattr(entry.router, "replay_epoch", None)
+        if epoch != entry.replay_epoch:
+            for handle in entry.handles.values():
+                self.snapshots.discard(handle=handle)
+            entry.replay_epoch = epoch
+            if entry.opened and "replay_epoch" in entry.opened["data"]:
+                entry.opened = dict(entry.opened, data=dict(entry.opened["data"], replay_epoch=epoch))
+
+    @staticmethod
+    def _bound(entry, result):
+        data, meta = entry.router.artifacts.bound_result(result["data"])
+        return dict(result, data=data, meta={**result["meta"], **meta})
+
+    async def _retain(self, entry, key, name, args):
+        caller, handle, _ = key
+        result = await entry.router.execute(name, args, session_verified=True, retain=True)
+        self._sync_epoch(entry)
+        value = result["data"]
+        envelope = value["result"] if name == "get_bindings" else value
+        data = envelope.get("data")
+        if not envelope.get("ok") or not isinstance(data, dict):
+            result["meta"].update(retained=False, reason="QUERY_FAILED")
+        else:
+            if key in self._retaining:
+                stored = dict(data, binding_kind=value["binding_kind"]) if name == "get_bindings" else data
+                result["meta"].update(self.snapshots.save(caller, handle, entry.replay_epoch, name, stored, args))
+            else:
+                result["meta"].update(retained=False, reason="DISCONNECTED")
+            projected = dict(envelope, data=project(name, data, args))
+            result["data"] = dict(value, result=projected) if name == "get_bindings" else projected
+        return self._bound(entry, result)
 
     async def _drain_close(self, router):
         # Cleanup owns the backend even if the caller cancels repeatedly.
@@ -344,6 +387,7 @@ class SharedRouter:
                     await self._invalidate(entry, "CAPTURE_CHANGED")
                     raise
                 capture_id = entry.handles.get(caller)
+                self._sync_epoch(entry)
                 if capture_id is None:
                     capture_id = uuid.uuid4().hex
                     entry.handles[caller] = capture_id
@@ -360,6 +404,9 @@ class SharedRouter:
     async def execute(self, name, args):
         require(not self._closed and not self.should_exit, "SERVICE_CLOSED", "The shared service is shutting down")
         args = dict(args or {})
+        retain = args.pop("retain", False)
+        require(type(retain) is bool and (not retain or name in MODULES), "INVALID_ARGUMENT",
+                "retain requires a top-level analysis query")
         if name == "list_instances" or name == "get_backend_status" and not args.get("capture_id"):
             return self._response(self.status())
         if name == "list_captures":
@@ -370,10 +417,26 @@ class SharedRouter:
         if name == "open_capture":
             return await self._open(args, caller)
         capture_id = args.pop("capture_id", None)
+        if name == "read_result":
+            owned = self.handles.get(capture_id) if isinstance(capture_id, str) else None
+            require(owned and owned[0] == caller, "RESULT_NOT_FOUND", "Unknown result")
+            entry = owned[1]
+            async with entry.lock:
+                self._sync_epoch(entry)
+                data = self.snapshots.read(caller, capture_id, entry.replay_epoch, args)
+                return self._bound(entry, self._response(data, capture_id))
         entry = self._lookup(capture_id, caller)
         # Reject invalid exports before reopening an on-demand capture. Publication
         # is atomic across entries and processes, independent of this replay lock.
         validate_export(name, args)
+        if retain:
+            require(entry.recipe["backend"] == "gui", "UNSUPPORTED_OPERATION", "Retention requires a GUI replay")
+            try:
+                validate_view(name, args)
+            except ValueError as exc:
+                raise FusionError("INVALID_ARGUMENT", str(exc)) from exc
+            key = (caller, capture_id, object())
+            self._retaining.add(key)
         entry.pending += 1
         try:
             async with entry.lock:
@@ -388,7 +451,9 @@ class SharedRouter:
                     return self._response({"released": True, "remaining_handles": len(entry.handles)}, capture_id)
                 try:
                     await self._validate(entry)
-                    if name == "get_backend_status":
+                    if retain:
+                        result = await self._retain(entry, key, name, args)
+                    elif name == "get_backend_status":
                         result = self._response(self._target_status(entry))
                     elif name == "list_backend_tools":
                         require(args.get("backend", entry.recipe["backend"]) == entry.recipe["backend"],
@@ -404,13 +469,17 @@ class SharedRouter:
                         await self._invalidate(entry, "CAPTURE_CHANGED")
                     raise
                 finally:
+                    self._sync_epoch(entry)
                     if name not in METADATA_TOOLS:
                         entry.last_used = self._last_work = self.clock()
                 return self._decorate(result, entry, capture_id)
         finally:
+            if retain:
+                self._retaining.discard(key)
             entry.pending -= 1
 
     async def reap_idle(self):
+        self.snapshots.expire()
         if self._closed:
             return
         for entry in list(self.entries.values()):

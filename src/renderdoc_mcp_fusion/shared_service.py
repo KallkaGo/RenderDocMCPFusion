@@ -528,6 +528,7 @@ async def _serve_service(config, spec, *, router_factory=None, reap_interval=1.0
         leases.close()
         raise
     router.connector_leases = leases
+    leases.on_disconnect = getattr(router, "disconnect", None)
     router.keep_alive = False
     listener = None
     serving = supervisor = None

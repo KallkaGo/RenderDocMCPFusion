@@ -17,9 +17,15 @@ from .domains.texture import TextureServiceMixin
 from .domains.analysis import AnalysisServiceMixin
 from .domains.bundle_export import BundleExportServiceMixin
 from .domains.query_api import QueryAPIServiceMixin
+from .domains.pixel_probe import PixelProbeMixin
+from .domains.draw_diagnostics import DrawDiagnosticsMixin
+from .domains.descriptor_access import DescriptorAccessMixin
 
 
 class ObserveService(
+    DrawDiagnosticsMixin,
+    PixelProbeMixin,
+    DescriptorAccessMixin,
     AnalysisServiceMixin,
     BundleExportServiceMixin,
     QueryAPIServiceMixin,

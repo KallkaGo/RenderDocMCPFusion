@@ -2,7 +2,7 @@
 
 RenderDoc MCP Fusion 为 MCP 客户端提供 RDC 抓帧分析工具。多个客户端可以共用一个本地后台服务。
 
-0.1.0 提供 46 个 MCP 工具。它可以查询绘制、着色器、资源和像素，读取 GPU 性能计数器，并导出绘制包及 Unity 导入包。可用能力取决于回放后端、抓帧内容和本机环境。
+0.1.0 提供 50 个 MCP 工具。它可以查询绘制、着色器、资源和像素，读取 GPU 性能计数器，并导出绘制包及 Unity 导入包。可用能力取决于回放后端、抓帧内容和本机环境。
 
 ## 运行要求
 
@@ -256,6 +256,7 @@ GUI 模式需要 Fusion Bridge 读取 RenderDoc 数据。自动启动流程通�
 | 查询着色器和绑定 | `get_shader_info`、`search_shaders`、`get_bindings`、`get_bound_textures`、`get_cbuffer_data`、`debug_vulkan_bindings` |
 | 查询资源 | `get_textures`、`get_buffers`、`get_resources`、`get_texture_info`、`get_texture_data`、`get_buffer_contents` |
 | 查询像素和调试 | `pick_pixel`、`get_texture_minmax`、`pixel_history`、`debug_pixel`、`debug_vertex`、`get_post_vs_data`、`get_debug_messages` |
+| 单帧诊断与证据 | `diagnose_draw`、`probe_pixels`、`get_descriptor_access`、`read_result` |
 | 分析绘制 | `analyze_lighting`、`identify_drawcalls`、`find_draws_by_shader`、`find_draws_by_texture`、`find_draws_by_resource` |
 | 查询 GPU 性能 | `enumerate_counters`、`fetch_counters`、`get_action_timings` |
 | 导出数据 | `export_buffer`、`export_texture`、`export_mesh`、`export_render_target` |
@@ -279,6 +280,40 @@ GUI 模式需要 Fusion Bridge 读取 RenderDoc 数据。自动启动流程通�
 | headless 渲染目标 | `export_render_target` 复用当前回放进程导出 PNG。只有缺少 outputDir 的旧引擎才使用 CLI 重新打开捕获 |
 
 GUI 专用调用在 headless 捕获句柄上会返回 `UNSUPPORTED_OPERATION`。需要这些能力时，请重新调用 `open_capture` 并指定 `backend="gui"`。工具不会自动切换后端。
+
+### 排查一个 Draw 为什么看不到
+
+新 GUI 的 `open_capture` 回执在 `data.features` 中声明可用方法。三个分析工具分别对应 `draw_diagnostics_v1`、`probe_pixels_v1` 和 `descriptor_access_v1`。旧窗口缺这些特性时继续用 `get_bindings`、`pick_pixel` 和 `pixel_history`。以下示例使用项目 Vulkan 样本的事件和像素坐标；换抓帧时替换实际值。
+
+先用 `diagnose_draw` 检查覆盖和测试结果。省略 `points` 时只看目标及状态。多个可能目标会返回 `needs_target`，用 `resource_id`、`color_slot` 和子资源进一步指定。
+
+```json
+{"capture_id":"当前连接的 GUI 句柄","event_id":11,"color_slot":0,"points":[{"x":250,"y":250},{"x":100,"y":100}],"observation_event_id":12,"view":"brief","retain":true}
+```
+
+看 `data.data.samples` 中的失败标记、通道变化和 `next_change_eid`。观察终点只追踪同一资源和子资源；后续改写不等于完全覆盖。没有片元记录不能断定被剔除。需要图时额外传 `overlays`，从 `drawcall`、`wireframe`、`depth`、`stencil`、`backface_cull`、`viewport_scissor` 选最多两种。仅支持单采样、非数组 2D 颜色目标的基础层。检查每张 PNG 的 `status` 及路径；缺附件或图生成失败时仍可读取其他证据。
+
+已知纹理和位置时用 `probe_pixels`，一次读 1–8 个点，原点是所选 mip 左上角。MSAA 必须指定 `sample`。需要原始片元时传 `view:"full"`：
+
+```json
+{"capture_id":"当前连接的 GUI 句柄","event_id":11,"resource_id":"ResourceId::130","points":[{"x":250,"y":250},{"x":100,"y":100}],"view":"full","limit":100}
+```
+
+逐点检查 `pixel_history.next_offset`，续页只传仍有记录的点，在该点内设置 `offset`，顶层传 `include:["history"]` 和上一页的 `expected_epoch`（取 `data.data.replay_epoch`）。每点最多 1000 条，每包最多请求 2000 条。遇到 `STALE_EVIDENCE` 从第一页重新查询。检查 `errors`、`missing`、`pending_indices` 和 `conflicts`，不能把失败或未读完的点当成没有变化。
+
+用 `get_descriptor_access` 按事件、阶段、类别或槽位查看描述符，例如 `event_id:11, stage:"ps", category:"srv"`。先按 `next_offset` 读完当前窗口，再按 `next_scan_offset` 换窗口并重置页偏移。当前版本没有经验证的动态反馈通路，`evidence:"observed"` 会返回 `unsupported`。绑定和静态反射不能证明某个像素采样过该资源。
+
+### 先读摘要，再展开证据
+
+上述三个分析工具和 GUI 的 `get_bindings` 可传 `view`（`brief`、`standard`、`full`）及 `fields`，如 `["state","io"]`。默认绑定查询保留原结果。摘要省略项看 `omitted_fields`、`omitted_rows`；要逐行分析请使用 full。只有 `get_bindings` 与 `get_descriptor_access` 支持作为这些新查询的批量子项。
+
+单独调用时传 `retain:true`，若回执有 `meta.result_ref`，可在同一连接和句柄用 `read_result` 取回已采集的页，不触发回放：
+
+```json
+{"capture_id":"同一 GUI 句柄","result_ref":"刚才的 meta.result_ref","fields":["samples","fragments"],"offset":0,"limit":16}
+```
+
+该示例读取上方绘制诊断。明细在 `data.payload`，快照内部页码在 `data.pages`。快照不是当前窗口的实时状态。有效期 10 分钟，单条最多 2 MiB，释放句柄、断连、已知回放代次变化或容量淘汰后不可再读。未采集模块返回 `NOT_CAPTURED`，失效引用返回 `RESULT_NOT_FOUND`。
 
 ### 已知绘制时，一次读出绑定和纹理
 

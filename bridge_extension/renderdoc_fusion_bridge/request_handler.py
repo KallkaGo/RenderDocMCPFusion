@@ -5,6 +5,7 @@ import time
 from .observe import CaptureStatusService, ObserveService
 from .domains.camera import ReplayCameraService
 from .domains.analysis import replay_failure
+from .domains.pixel_probe import FEATURES
 
 
 class RequestHandler:
@@ -16,7 +17,7 @@ class RequestHandler:
         "get_shader_source", "get_shader_code", "inspect_texture_usage", "get_textures", "get_buffers", "get_resources",
         "get_texture_info", "get_texture_data", "get_buffer_contents", "pick_pixel", "get_texture_minmax", "pixel_history",
         "get_post_vs_data", "get_debug_messages", "get_bound_textures", "analyze_lighting", "find_draws_by_shader",
-        "find_draws_by_resource", "find_draws_by_texture", "debug_vulkan_bindings",
+        "find_draws_by_resource", "find_draws_by_texture", "debug_vulkan_bindings", "get_descriptor_access",
     ))
 
     def __init__(self, ctx):
@@ -26,7 +27,10 @@ class RequestHandler:
         camera_service = ReplayCameraService(ctx)
         self._handlers = {
             "ping": lambda _params: {"status": "ok", "message": "pong"},
-            "get_capture_status": capture_service.run,
+            "get_capture_status": self._capture_status,
+            "probe_pixels": observe_service.probe_pixels,
+            "diagnose_draw": observe_service.diagnose_draw,
+            "get_descriptor_access": observe_service.get_descriptor_access,
             "get_replay_camera_state": camera_service.get_replay_camera_state,
             "configure_replay_camera": camera_service.configure_replay_camera,
             "reset_replay_camera": camera_service.reset_replay_camera,
@@ -84,6 +88,14 @@ class RequestHandler:
         self._fatal_replay = None
         observe_service._fatal_callback = self._record_fatal_replay
         capture_service._fatal_callback = self._record_fatal_replay
+
+    def _capture_status(self, params):
+        status = self._capture_service.run(params)
+        data = status.get("data")
+        if data and data.get("loaded"):
+            self._observe_service._ensure_capture_cache()
+            data.update(features=FEATURES, replay_epoch=self._observe_service._replay_epoch)
+        return status
 
     def _record_fatal_replay(self, message):
         self._observe_service.invalidate_capture_cache()

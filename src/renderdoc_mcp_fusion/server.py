@@ -14,7 +14,7 @@ from .errors import FusionError
 from .gui import EID, EXPORT_EID, STAGE, field, schema
 from .shared_router import SharedRouter
 from . import __version__
-from .extended_api import COMPUTE_HASH, PUBLIC_EXTRA_SPECS
+from .extended_api import COMPUTE_HASH, PUBLIC_EXTRA_SPECS, RETAIN, VIEW
 
 
 EVENT = {"event_id": EID}
@@ -28,7 +28,11 @@ SPECS = [
     ("list_draws", "List capture draw/action events with bounded results. Inspect returned event kinds. Headless v0.3.0 names may be empty; event IDs are authoritative.", schema({"filter": field("string"), "limit": field("integer", minimum=1, maximum=10000, default=100), "action_types": field("array", items=field("string", enum=["Draw", "Dispatch", "Clear", "Copy", "Marker", "All"]), minItems=1, maxItems=6, uniqueItems=True), "after_event_id": field("integer", minimum=0), "eid_min": EID, "eid_max": EID})),
     ("get_pipeline_state", "Pipeline at an explicit event. GUI includes D3D12 fixed-function state; bundled headless returns a limited pipeline summary.", schema(EVENT, ["event_id"])),
     ("get_shader_info", "Read shader reflection, disassembly, source or source-with-disassembly fallback (code). GUI text is paginated with offset/max_lines. Headless supports reflect/disasm only.", schema({**EVENT, "stage": STAGE, "mode": field("string", enum=["reflect", "disasm", "source", "code"], default="reflect"), "offset": field("integer", minimum=0), "max_lines": field("integer", minimum=1, maximum=10000), "file_index": field("integer", minimum=0)}, ["event_id"])),
-    ("get_bindings", "Return actual GUI bound resources or explicitly labeled headless declarations. Never infer missing texture IDs.", schema({**EVENT,
+    ("read_result", "Read saved evidence from this handle without replay. Select modules captured with retain=true.",
+     schema({"result_ref": field("string", minLength=1), "fields": VIEW["fields"],
+             "offset": field("integer", minimum=0), "limit": field("integer", minimum=1, maximum=256)},
+            ["result_ref", "fields"])),
+    ("get_bindings", "Return actual GUI bound resources or explicitly labeled headless declarations. Never infer missing texture IDs.", schema({**EVENT, **VIEW, "retain": RETAIN,
         "texture_stages": field("string", enum=["auto", "all"], description=(
             "GUI only: include stage_textures in the same replay. auto reads bound PS/CS, or all bound stages "
             "when inputs/UAVs are truncated. Older bridges may omit stage_textures; use get_bound_textures then."))}, ["event_id"])),

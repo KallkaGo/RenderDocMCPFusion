@@ -2,6 +2,8 @@
 
 import renderdoc as rd
 
+from .result_views import binding_fields
+
 
 class PacketServiceMixin:
     def _action_name(self, action):
@@ -244,47 +246,54 @@ class PacketServiceMixin:
         mode = params.get("texture_stages")
         if mode not in (None, "auto", "all"):
             return self._analysis_envelope(code="invalid_params", message="Expected texture_stages auto or all")
+        projected = bool({"fields", "view", "expected_epoch"}.intersection(params))
+        if projected and int(action.eventId) != eid:
+            return self._analysis_envelope(code="invalid_params", message="Expected exact action EID")
+        try:
+            fields = binding_fields(params)
+        except ValueError as exc:
+            return self._analysis_envelope(code="invalid_params", message=str(exc))
+        stages = mode and "stage_textures" in fields
+        packet = dict(eid=eid, name=self._action_name(action), type=kind)
+        if "context" in fields:
+            packet["context"] = self._pass_context_for_eid(eid)
+        if "counts" in fields:
+            packet["counts"] = dict(idx=int(getattr(action, "numIndices", 0) or 0),
+                                    inst=int(getattr(action, "numInstances", 0) or 0))
+
+        def collect(controller):
+            if fields.intersection(("pipe", "shader", "io", "state")) or stages:
+                self._set_frame_event(controller, eid, force=projected)
+            if "pipe" in fields or stages:
+                packet["pipe"] = self._collect_pipeline_state(controller, eid, kind)
+            if "shader" in fields:
+                shader = "cs" if kind == "Dispatch" else "ps"
+                packet["shader"] = self._collect_shader_inspect(controller, eid, shader,
+                    self._stage_enum_from_name(shader), include_code=include_shader_code)
+            if "io" in fields or stages:
+                packet["io"] = self._collect_event_io_packet(controller, action, kind)
+            if "state" in fields:
+                packet["state"] = self._collect_fixed_function_state(controller, eid)
+            if stages:
+                packet["stage_textures"] = self._packet_textures(controller, eid, packet, mode)
+            if projected:
+                missing = [dict(scope="state", code=k) for k in packet.get("state", {}).get("unsupported", {})]
+                missing.extend(dict(scope="io", code=k) for k, v in packet.get("io", {}).items()
+                               if isinstance(v, dict) and (v.get("truncated") or v.get("errors")))
+                missing.extend(dict(scope="stage", code=k) for k, v in packet.get("stage_textures", {}).items()
+                               if not v.get("complete") or v.get("errors"))
+                packet["missing"] = missing
+            return packet
+
+        if projected:
+            return self._p3_execute(params, collect, "get_bindings")
         self._ensure_capture_cache()
         before = self._replay_seeks
-        collected = {}
-        def collect(controller):
-            self._set_frame_event(controller, eid, force=False)
-            collected["pipe"] = self._collect_pipeline_state(controller, eid, kind)
-            stage_name = "cs" if kind == "Dispatch" else "ps"
-            collected["shader"] = self._collect_shader_inspect(controller, eid, stage_name,
-                self._stage_enum_from_name(stage_name), include_code=include_shader_code)
-            collected["io"] = self._collect_event_io_packet(controller, action, kind)
-            collected["state"] = self._collect_fixed_function_state(controller, eid)
-            if mode:
-                collected["stage_textures"] = self._packet_textures(controller, eid, collected, mode)
         self._replay_invoke(collect)
-
-        packet = {
-            "eid": eid,
-            "name": action.customName or action.GetName(self.ctx.GetStructuredFile()),
-            "type": kind,
-            "context": self._pass_context_for_eid(eid),
-            "counts": {
-                "idx": int(getattr(action, "numIndices", 0) or 0),
-                "inst": int(getattr(action, "numInstances", 0) or 0),
-            },
-            "pipe": collected.get("pipe"),
-            "shader": collected.get("shader"),
-            "io": collected.get("io"),
-            "state": collected.get("state"),
-        }
-        meta = {"cap": "active", "truncated": False}
+        result = self._analysis_envelope(packet)
         if mode:
-            packet["stage_textures"] = collected["stage_textures"]
-            meta["replay_seeks"] = self._replay_seeks - before
-
-        return {
-            "ok": True,
-            "mode": "summary",
-            "data": packet,
-            "err": None,
-            "meta": meta,
-        }
+            result["meta"]["replay_seeks"] = self._replay_seeks - before
+        return result
 
     def _collect_children(self, eid, limit):
         action = self.ctx.GetAction(eid)

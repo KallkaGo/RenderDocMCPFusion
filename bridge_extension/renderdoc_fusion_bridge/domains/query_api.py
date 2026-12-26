@@ -264,10 +264,9 @@ class QueryAPIServiceMixin:
     def pixel_history(self, params):
         def collect(controller):
             texture, sub, x, y, cast = self._query_pixel(controller, params)
-            history = controller.PixelHistory(texture.resourceId, x, y, sub, cast)
-            # History can include later writes; eid is the requested upper bound.
-            history = [item for item in history if int(item.eventId) <= int(params["eid"])]
-            page, truncated = _page(params, history, _json)
+            stats = dict(history_calls=0, history_hits=0, uncached=0)
+            history = self._pixel_rows(controller, texture, sub, cast, int(params["eid"]), x, y, stats)
+            page, truncated = _page(params, history, lambda item: item)
             page.update({"rid": str(texture.resourceId), "x": x, "y": y})
             return page, truncated
         return self._query(params, collect, event=True, force_event=True)

@@ -28,6 +28,7 @@ class ConnectorLeases:
         self._lease_timeout = lease_timeout
         self._grace_period = grace_period
         self._leases = {}
+        self.on_disconnect = None
         self._empty_since = clock()
         self._closed = False
 
@@ -37,6 +38,8 @@ class ConnectorLeases:
         last_expiry = None
         for client_id in expired:
             deadline = self._leases.pop(client_id)
+            if self.on_disconnect:
+                self.on_disconnect(client_id)
             last_expiry = deadline if last_expiry is None else max(last_expiry, deadline)
         if last_expiry is not None and not self._leases:
             # A delayed poll must not give dead connectors extra grace time.
@@ -59,6 +62,8 @@ class ConnectorLeases:
         self._expire(now)
         if client_id in self._leases:
             del self._leases[client_id]
+            if self.on_disconnect:
+                self.on_disconnect(client_id)
             if not self._leases:
                 self._empty_since = now
 

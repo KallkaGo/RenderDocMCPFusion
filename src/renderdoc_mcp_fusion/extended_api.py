@@ -19,6 +19,13 @@ PAGE = {"offset": UINT, "limit": field("integer", minimum=1, maximum=1000, defau
 SUBRESOURCE = {"mip": UINT, "slice_index": UINT, "sample": UINT}
 CAST = {"type_cast": field("string", enum=["Typeless", "Float", "UNorm", "SNorm", "UInt", "SInt", "Depth", "UNormSRGB"], default="Typeless")}
 RESOURCE_EVENT = {"eid": EID, "rid": RID}
+P3_FEATURES = {"diagnose_draw": "draw_diagnostics_v1", "probe_pixels": "probe_pixels_v1",
+               "get_descriptor_access": "descriptor_access_v1"}
+VIEW = {"view": field("string", enum=["brief", "standard", "full"]),
+        "fields": field("array", items=field("string"), minItems=1, uniqueItems=True),
+        "expected_epoch": field("string", minLength=1)}
+RETAIN = field("boolean", description="Keep this page for read_result on this handle. Not available inside batch_query.")
+OVERLAYS = ["drawcall", "wireframe", "depth", "stencil", "backface_cull", "viewport_scissor"]
 COMPUTE_HASH = field("boolean", default=False, description=(
     "Compute SHA-256 for each exported file. By default sha256 is null."))
 XY = {"x": UINT, "y": UINT}
@@ -30,6 +37,23 @@ CODE = {"eid": EID, "stage": STAGE, "offset": UINT,
 # Each definition names an implemented bridge method. Lifecycle and editor
 # mutations are deliberately excluded from this capture analysis catalog.
 DEFINITIONS = [
+    ("probe_pixels", "probe_pixels", "Read up to 8 top-left pixels at one event. Full view returns raw per-point history pages. Continue unfinished points with offset and expected_epoch.",
+     schema({**RESOURCE_EVENT, **SUBRESOURCE, **CAST, **VIEW,
+             "points": field("array", minItems=1, maxItems=8, items=schema({**XY, "offset": UINT}, ["x", "y"])),
+             "include": field("array", minItems=1, uniqueItems=True, items=field("string", enum=["pick", "history"])),
+             "budget_ms": field("integer", minimum=1, maximum=60000), "limit": PAGE["limit"]},
+            ["eid", "rid", "points"])),
+    ("diagnose_draw", "diagnose_draw", "Check one draw's targets, tests and optional points through observation_event_id. Overlays are opt-in. Later changes do not prove full occlusion.",
+     schema({**RESOURCE_EVENT, **SUBRESOURCE, **CAST, **VIEW,
+             "color_slot": field("integer", minimum=0, maximum=7), "observation_event_id": EID,
+             "points": field("array", minItems=1, maxItems=8, items=schema(XY, ["x", "y"])),
+             "overlays": field("array", maxItems=2, items=field("string", enum=OVERLAYS))},
+            ["eid"])),
+    ("get_descriptor_access", "get_descriptor_access", "List descriptor evidence at a Draw or Dispatch. Static bindings do not establish dynamic or per-pixel access. Page within each scan window.",
+     schema({**RESOURCE_EVENT, **VIEW, "stage": STAGE, "category": field("string", enum=["srv","uav","cbv","sampler"]),
+             "set_or_space": UINT, "binding": UINT, "array_element": UINT,
+             "evidence": field("string", enum=["all", "observed"]), "offset": UINT, "scan_offset": UINT,
+             "limit": field("integer", minimum=1, maximum=256, default=64)}, ["eid"])),
     ("get_frame_summary", "get_frame_packet", "Summarize frame passes.", schema({"limit": field("integer", minimum=1, maximum=1000, default=100)})),
     ("get_draw_call_details", "get_draw_packet", "Inspect an explicit draw and its bindings.", schema({"eid": EID}, ["eid"])),
     ("get_textures", "get_textures", "List texture metadata with pagination.", schema(PAGE)),
@@ -75,7 +99,7 @@ for _public, _native, _description, _spec in DEFINITIONS:
     if _native == "identify_drawcalls":
         _spec["properties"]["render_target"] = deepcopy(RID)
 
-GUI_EXTRA_SCHEMAS = {native: deepcopy(spec) for _, native, _, spec in DEFINITIONS}
+GUI_EXTRA_SCHEMAS = {native: deepcopy(spec) for _, native, _, spec in DEFINITIONS if native != "diagnose_draw"}
 GUI_EXTRA_SCHEMAS["inspect_texture_usage"] = schema({
     "rid": RID, **RANGE, "limit": field("integer", minimum=1, maximum=1000),
     "timeline_only": field("boolean", description="Texture or buffer usage rows without binding contexts. Follow next_offset."),
@@ -96,6 +120,8 @@ for _public, _native, _description, _spec in DEFINITIONS:
     _public_schema = deepcopy(_spec)
     _public_schema["properties"] = {PARAM_NAMES.get(key, key): value for key, value in _public_schema["properties"].items()}
     _public_schema["required"] = [PARAM_NAMES.get(key, key) for key in _public_schema["required"]]
+    if _public in P3_FEATURES:
+        _public_schema["properties"]["retain"] = RETAIN
     PUBLIC_EXTRA_SPECS.append((_public, ("GUI and headless: " if _public in {"get_frame_summary","get_textures","get_buffers","get_resources","get_texture_info","find_draws_by_resource","find_draws_by_texture","get_debug_messages","get_texture_minmax"} else "GUI: ") + _description, _public_schema))
 
 
@@ -226,6 +252,12 @@ async def dispatch_extended(router, selected, name, arguments):
             "Use list_backend_tools for available headless operations.")
     reverse_names = {value: key for key, value in PARAM_NAMES.items()}
     params = {reverse_names.get(key, key): value for key, value in arguments.items()}
+    if name == "diagnose_draw" and params.get("overlays"):
+        directory = router.export_path("overlays", "", directory=True)
+        directory.mkdir()
+        params["overlay_dir"] = str(directory)
+    if name == "probe_pixels":
+        params["budget_ms"] = min(params.get("budget_ms", 30000), int(router.config.timeout * 900))
     if name in {"export_drawcall", "export_to_unity"}:
         params["dest"] = str(router.export_path(name, "", params.get("dest"), directory=True))
     elif params.get("dest"):
