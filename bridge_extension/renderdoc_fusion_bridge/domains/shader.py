@@ -1016,6 +1016,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
             old_local_replacement = replacements.get(shader_str)
 
             controller.ReplaceResource(shader, new_shader)
+            self.invalidate_capture_cache()
             self._set_frame_event(controller, eid, force=False)
 
             replacements[shader_str] = new_shader
@@ -1120,6 +1121,7 @@ class ShaderServiceMixin(ShaderSupportMixin):
                 replacement_to_original.pop(str(replacement), None)
 
             controller.RemoveReplacement(original)
+            self.invalidate_capture_cache()
             if eid is not None:
                 self._set_frame_event(controller, int(eid), force=False)
 

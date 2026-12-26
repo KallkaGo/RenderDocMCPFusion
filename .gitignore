@@ -20,6 +20,9 @@ dist/
 htmlcov/
 cmake-build-*/
 
+# Local development notes
+/docs/
+
 # Local configuration and credentials
 .env
 .env.*

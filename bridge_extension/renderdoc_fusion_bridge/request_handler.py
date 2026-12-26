@@ -75,7 +75,7 @@ class RequestHandler:
             "pixel_history", "debug_pixel", "debug_vertex", "get_post_vs_data",
             "get_debug_messages", "get_bound_textures", "analyze_lighting",
             "identify_drawcalls", "enumerate_counters", "fetch_counters", "get_action_timings",
-            "find_draws_by_shader", "find_draws_by_resource", "find_draws_by_texture",
+            "find_draws_by_shader", "search_shaders", "find_draws_by_resource", "find_draws_by_texture",
             "debug_vulkan_bindings", "export_drawcall", "export_to_unity",
         ):
             self._handlers[method] = getattr(observe_service, method)
@@ -86,6 +86,7 @@ class RequestHandler:
         capture_service._fatal_callback = self._record_fatal_replay
 
     def _record_fatal_replay(self, message):
+        self._observe_service.invalidate_capture_cache()
         self._fatal_replay = {"ok": False, "mode": "summary", "data": None,
             "err": {"code": "replay_fatal_error", "msg": str(message)},
             "meta": {"cap": "invalid", "truncated": False}}
@@ -211,6 +212,9 @@ class RequestHandler:
             failure = None if recovery else self._fatal_replay
             if failure is not None:
                 return {"id": request_id, "result": failure}
+            if not hasattr(self._ctx, "ResourceNameCacheID"):
+                # Old frontends cannot signal same-path reload or GUI replacements.
+                self._observe_service.invalidate_capture_cache()
             if method == "batch":
                 result = self._handle_batch(params, expected_capture_path=expected)
             else:
@@ -220,6 +224,7 @@ class RequestHandler:
                 self._observe_service.invalidate_capture_cache()
                 self._capture_service.invalidate_capture_cache()
             if (result.get("err") or {}).get("code") == "replay_fatal_error":
+                self._observe_service.invalidate_capture_cache()
                 self._fatal_replay = result
             return {"id": request_id, "result": result}
         except Exception as exc:

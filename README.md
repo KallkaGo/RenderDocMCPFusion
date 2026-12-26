@@ -2,7 +2,7 @@
 
 RenderDoc MCP Fusion 为 MCP 客户端提供 RDC 抓帧分析工具。多个客户端可以共用一个本地后台服务。
 
-0.1.0 提供 44 个 MCP 工具。它可以查询绘制、着色器、资源和像素，读取 GPU 性能计数器，并导出绘制包及 Unity 导入包。可用能力取决于回放后端、抓帧内容和本机环境。
+0.1.0 提供 46 个 MCP 工具。它可以查询绘制、着色器、资源和像素，读取 GPU 性能计数器，并导出绘制包及 Unity 导入包。可用能力取决于回放后端、抓帧内容和本机环境。
 
 ## 运行要求
 
@@ -252,8 +252,8 @@ GUI 模式需要 Fusion Bridge 读取 RenderDoc 数据。自动启动流程通�
 | --- | --- |
 | 服务和捕获状态 | `get_backend_status`、`list_instances`、`get_capture_status` |
 | 查找、打开和释放抓帧 | `list_captures`、`open_capture`、`release_capture` |
-| 查询帧和绘制 | `list_draws`、`get_frame_summary`、`get_draw_call_details`、`get_pipeline_state` |
-| 查询着色器和绑定 | `get_shader_info`、`get_bindings`、`get_bound_textures`、`get_cbuffer_data`、`debug_vulkan_bindings` |
+| 查询帧和绘制 | `list_draws`、`get_frame_summary`、`get_draw_call_details`、`get_pipeline_state`、`batch_query` |
+| 查询着色器和绑定 | `get_shader_info`、`search_shaders`、`get_bindings`、`get_bound_textures`、`get_cbuffer_data`、`debug_vulkan_bindings` |
 | 查询资源 | `get_textures`、`get_buffers`、`get_resources`、`get_texture_info`、`get_texture_data`、`get_buffer_contents` |
 | 查询像素和调试 | `pick_pixel`、`get_texture_minmax`、`pixel_history`、`debug_pixel`、`debug_vertex`、`get_post_vs_data`、`get_debug_messages` |
 | 分析绘制 | `analyze_lighting`、`identify_drawcalls`、`find_draws_by_shader`、`find_draws_by_texture`、`find_draws_by_resource` |
@@ -279,6 +279,48 @@ GUI 模式需要 Fusion Bridge 读取 RenderDoc 数据。自动启动流程通�
 | headless 渲染目标 | `export_render_target` 复用当前回放进程导出 PNG。只有缺少 outputDir 的旧引擎才使用 CLI 重新打开捕获 |
 
 GUI 专用调用在 headless 捕获句柄上会返回 `UNSUPPORTED_OPERATION`。需要这些能力时，请重新调用 `open_capture` 并指定 `backend="gui"`。工具不会自动切换后端。
+
+### 已知绘制时，一次读出绑定和纹理
+
+对 GUI 抓帧调用 `get_bindings`，可选 `texture_stages`，例如：
+
+```json
+{"capture_id":"当前连接的 GUI 句柄","event_id":1828,"texture_stages":"auto"}
+```
+
+`auto` 查询已绑定的 PS / CS；输入纹理或输出 UAV 列表被截断时展开全部已绑定阶段。深度回溯可直接指定 `all`。省略该项仍返回原绑定包。多个事件可作为 `batch_query` 的独立子项，子项只传 event_id 和 texture_stages。
+
+检查 `data.result.data.stage_textures` 中每个阶段的 `complete` 和 `errors`；字段缺失时用 `get_bound_textures` 补查，不当成空绑定。Headless 保持原来的声明查询，不支持此选项。
+
+### 查纹理上一次可能的写入
+
+先在 `list_backend_tools` 中确认 GUI 的 `inspect_texture_usage` 支持 `timeline_only`。把上一条查询得到的实际纹理 ID 交给 `call_backend_tool`：
+
+```json
+{"capture_id":"当前连接的 GUI 句柄","tool_name":"inspect_texture_usage","arguments":{"rid":"ResourceId::260951","eid_max":1827,"timeline_only":true,"offset":0,"limit":128}}
+```
+
+轻量时间线可查纹理和缓冲，保留计算、复制、清除等非 Draw 访问，省去定位事件获取槽位的步骤。保持范围不变，按 `data.data.next_offset` 翻页到 null；每一项是一条访问，同一事件可有多项。旧窗口没有此字段时检查 `data.meta.truncated`，不要把截断当作查完。多个资源可以在同一批里查询，各自独立翻页。
+
+读记录的 `version_eid` 只表示该资源上一次可能的写入。是否修改了目标子资源或像素，还要核对绑定、像素历史和后续覆盖。
+
+### 不知道事件编号时，先搜着色器
+
+用新桥接打开 GUI 抓帧后，调用顶层 `search_shaders`。例如，在 EID 1200 到 1800 之间查找包含 `sample_c` 的像素着色器：
+
+```json
+{"capture_id":"当前连接的捕获句柄","stage":"ps","pattern":"sample_c","eid_min":1200,"eid_max":1800,"scan_limit":128,"limit":8,"context_lines":1}
+```
+
+- 每次指定一个阶段。图形阶段查 Draw，`cs` 查 Dispatch。按行匹配反汇编中的字面文本（忽略大小写，1–128 字符，不能全是空白），不搜索源码。
+- 每页最多检查 `scan_limit` 个事件（默认 128，上限 512），遇到 `limit` 个命中变体即停止（默认 8，上限 32）。冷回放耗时较长时，缩小范围或降低 `scan_limit`。
+- 读取 `data.data.items`。同一页内相同管线、Shader ID、阶段、入口及反汇编目标共用一个结果；无法确认身份时逐事件返回。每项带代表 `eid`、`shader_id`、首个命中行 `line` 和匹配行数 `matching_lines`。`context_lines` 指定前后各取 0–2 行，默认 1。长行会标记 `clipped`。
+- 即使本页没有命中，只要 `next_after_eid` 非空，就把它作为下一次的 `after_eid`，其他条件不变。跨页可能再次出现同一变体。读到末页且所有页 `errors` 均为空，才算查完。
+- 用 `get_shader_info` 核对代码：`event_id` 传代表 EID，`mode` 用 `disasm`，`offset` 传 `line - 1`。需要图形 Shader 的其他绘制时再用 `find_draws_by_shader`，它按 ID 和阶段匹配，不限定管线变体。
+
+两个查询按需复用当前 GUI 回放的事件绑定。只有需要代码时才反汇编，文本缓存每个回放最多 64 MiB，按最近使用顺序淘汰。重新加载或在 GUI 替换着色器会使缓存失效。`data.meta.replay_seeks` 统计本页为读取候选而定位事件的次数，不计恢复原事件；`disassemblies` 统计反汇编尝试次数。已知单个 EID 可直接查询，无需先建索引。
+
+旧窗口没有新方法时，请打开加载了新版桥接的新窗口。Headless 使用 `list_backend_tools` 确认是否有同名原生搜索，再通过 `call_backend_tool` 按实际参数调用；原生返回结构与上述 GUI 接口不同。
 
 ### 调用示例
 

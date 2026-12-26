@@ -16,7 +16,7 @@ from renderdoc_mcp_fusion.router import Router
 FIXTURE = ROOT / "vendor/headless_engine/tests/fixtures/vkcube.rdc"
 
 
-class GuiExports(unittest.IsolatedAsyncioTestCase):
+class GuiReplay(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="fusion-gui-exports-")
         self.addCleanup(tmp.cleanup)
@@ -43,6 +43,8 @@ class GuiExports(unittest.IsolatedAsyncioTestCase):
                 process.terminate()
                 process.wait(timeout=10)
 
+
+class GuiExports(GuiReplay):
     def check_file(self, path, record, enabled):
         self.assertEqual(record["bytes"], path.stat().st_size)
         if enabled:

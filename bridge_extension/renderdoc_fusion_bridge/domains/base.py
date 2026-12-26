@@ -3,6 +3,9 @@
 import sys
 import os
 
+from .shader_index import ShaderIndex
+from .usage_index import UsageIndex
+
 def _rid_key(value):
     text = str(value)
     return text.split("::", 1)[-1] if text.startswith("ResourceId::") else text
@@ -15,18 +18,20 @@ class BridgeService:
     def __init__(self, ctx):
         self.ctx = ctx
         self._capture_cache = {"action_index": {}, "valid_eids": set(), "marker_paths": {},
-                              "parent_marker": {}, "root_marker": {}, "disasm_cache": {},
+                              "parent_marker": {}, "root_marker": {}, "shader_index": ShaderIndex(),
+                              "usage_index": UsageIndex(), "resources_by_rid": {},
                               "resource_names": {}, "textures": [], "textures_by_rid": {},
                               "buffers": [], "buffers_by_rid": {}}
         self._resources_ready = False
         self._last_replay_eid = None
+        self._replay_seeks = 0
         self._replay_dirty = True
         self._cached_capture_key = None
         self._fatal_callback = None
 
     def _ensure_capture_cache(self):
         key = self._capture_key()
-        if key != self._cached_capture_key:
+        if key is None or key != self._cached_capture_key:
             self.invalidate_capture_cache()
             self._cached_capture_key = key
         return self._capture_cache
@@ -35,7 +40,10 @@ class BridgeService:
         try:
             path = self.ctx.GetCaptureFilename()
             st = os.stat(path)
-            return (path, st.st_mtime_ns, st.st_size)
+            # qrenderdoc 1.46 calls CacheResources on load (even the same path)
+            # and when registering or removing a shader replacement.
+            generation = getattr(self.ctx, "ResourceNameCacheID", None)
+            return (path, st.st_mtime_ns, st.st_size, generation() if generation else None)
         except (AttributeError, OSError):
             return None
 
@@ -71,12 +79,23 @@ class BridgeService:
         self._capture_cache["action_index"] = index
         return index
 
+    def _usage_resource(self, controller, rid, texture_only):
+        cache = self._ensure_capture_cache()
+        key = "textures_by_rid" if texture_only else "resources_by_rid"
+        if not cache[key]:
+            resources = controller.GetTextures() if texture_only else controller.GetResources()
+            cache[key] = {_rid_key(item.resourceId): item for item in resources}
+        return cache[key].get(_rid_key(rid))
+
+    def _usage_history(self, controller, rid):
+        return self._ensure_capture_cache()["usage_index"].read(controller, rid, self._usage_kind)
+
     def _get_resource_cache(self, controller=None):
         self._ensure_capture_cache()
         cache = self._capture_cache
         if self._resources_ready: return cache
         try:
-            resources = controller.GetResources() if controller is not None else []
+            resources = cache["resources_by_rid"].values() or (controller.GetResources() if controller is not None else [])
         except Exception: resources = []
         for resource in resources or ():
             rid = str(getattr(resource, "resourceId", "")); name = str(getattr(resource, "name", ""))
@@ -118,6 +137,7 @@ class BridgeService:
             return False
         try:
             controller.SetFrameEvent(eid, bool(force or self._replay_dirty))
+            self._replay_seeks += 1
         except Exception:
             self._replay_dirty = True
             raise

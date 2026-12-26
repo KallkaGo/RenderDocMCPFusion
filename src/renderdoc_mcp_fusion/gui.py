@@ -344,6 +344,9 @@ class GuiBackend:
                 pass
             raise
         except self._error_type as exc:
+            if name == "search_shaders" and str(exc).startswith("method_not_found:"):
+                raise FusionError("UNSUPPORTED_OPERATION",
+                    "This GUI window has an older bridge. Open a new window with the updated Fusion bridge.") from exc
             self.epoch += 1
             self.window_id = None
             raise BackendTransportError("GUI_TRANSPORT", "GUI bridge connection failed; open the capture again", str(exc)) from exc

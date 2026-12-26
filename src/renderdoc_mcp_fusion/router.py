@@ -14,7 +14,7 @@ from .artifacts import Artifacts
 from .errors import BackendTransportError, FusionError, require
 from .gui import GuiBackend
 from .headless import HeadlessBackend
-from .extended_api import PARAM_NAMES, PUBLIC_TO_NATIVE, dispatch_extended
+from .extended_api import GUI_EXTRA_SCHEMAS, PARAM_NAMES, PUBLIC_TO_NATIVE, dispatch_extended
 
 
 BATCH_READONLY_TOOLS = frozenset((
@@ -300,8 +300,29 @@ class Router:
         return {"backend": backend, "tools": list(tools.values()), "blocked_tools": sorted(HEADLESS_BLOCKED) if backend == "headless" else [],
             "note": "Native parameters and native result shapes; capture lifetime is managed by Fusion open_capture."}
 
+    @staticmethod
+    def _binding_args(args, backend):
+        require("event_id" in args, "INVALID_ARGUMENT", "event_id is required")
+        if "texture_stages" in args:
+            require(backend == "gui", "UNSUPPORTED_OPERATION", "texture_stages requires a GUI replay")
+            require(args["texture_stages"] in ("auto", "all"), "INVALID_ARGUMENT", "Expected auto or all")
+        if backend != "gui":
+            return {"eventId": args["event_id"]}
+        params = {"eid": args["event_id"], "include_shader_code": False}
+        if "texture_stages" in args:
+            params["texture_stages"] = args["texture_stages"]
+        return params
+
     def _gui_native_for_batch(self, tool, qa):
         """Translate a read-only top-level tool to a native GUI bridge call, or None."""
+        if tool == "call_backend_tool" and qa["tool_name"] == "inspect_texture_usage":
+            # Do not bypass the native schema when skipping the per-item dispatcher.
+            import jsonschema
+            params = qa.get("arguments", {})
+            spec = GUI_EXTRA_SCHEMAS["inspect_texture_usage"]
+            if not jsonschema.Draft202012Validator(spec).is_valid(params):
+                return None
+            return "inspect_texture_usage", params, None
         reverse_names = {value: key for key, value in PARAM_NAMES.items()}
         if tool == "list_draws":
             params = {"q": qa.get("filter", ""), "limit": qa.get("limit", 100)}
@@ -327,8 +348,7 @@ class Router:
                     params["file_index"] = qa["file_index"]
             return method, params, None
         if tool == "get_bindings":
-            require("event_id" in qa, "INVALID_ARGUMENT", "event_id is required")
-            return "get_draw_packet", {"eid": qa["event_id"], "include_shader_code": False}, "bindings"
+            return "get_draw_packet", self._binding_args(qa, "gui"), "bindings"
         if tool == "get_cbuffer_data":
             require("event_id" in qa, "INVALID_ARGUMENT", "event_id is required")
             params = {"eid": qa["event_id"], "stage": qa.get("stage", "ps")}
@@ -544,9 +564,7 @@ class Router:
             require(not any(key in args for key in ("offset", "max_lines", "file_index")), "UNSUPPORTED_OPERATION", "Headless shader queries do not support text pagination or source selection")
             return await selected.call("get_shader", {"eventId": eid, "stage": args.get("stage", "ps"), "mode": args.get("mode", "reflect")})
         if name == "get_bindings":
-            params = {"eid" if backend == "gui" else "eventId": eid}
-            if backend == "gui":
-                params["include_shader_code"] = False
+            params = self._binding_args(args, backend)
             result = await selected.call("get_draw_packet" if backend == "gui" else name, params)
             return {"binding_kind": "actual_resources" if backend == "gui" else "declarations_only", "result": result}
         if name == "get_cbuffer_data":

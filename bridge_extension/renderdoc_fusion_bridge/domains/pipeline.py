@@ -2,6 +2,8 @@
 
 import renderdoc as rd
 
+from .shader_index import Variant
+
 def output_binding_summary(pipe):
     """Use RenderDoc's API-neutral descriptor accessors; unknown is never zero."""
     result = {'rt': None, 'ds': None, 'errors': {}}
@@ -115,27 +117,34 @@ class ShaderSupportMixin:
             "error": disasm.get("error"),
         }
 
-    def _shader_disasm(self, controller, pipe, stage_enum, reflection):
+    @staticmethod
+    def _shader_context(controller, pipe, stage_enum):
+        targets = controller.GetDisassemblyTargets(True)
+        if not targets:
+            raise ValueError("No disassembly targets available")
         try:
-            targets = controller.GetDisassemblyTargets(True)
-            if not targets:
-                return {
-                    "target": None,
-                    "text": None,
-                    "line_count": 0,
-                    "error": "No disassembly targets available",
-                }
+            obj = (pipe.GetComputePipelineObject() if stage_enum == rd.ShaderStage.Compute
+                   else pipe.GetGraphicsPipelineObject())
+        except Exception:
+            obj = None
+        try:
+            entry = pipe.GetShaderEntryPoint(stage_enum)
+            sid = pipe.GetShader(stage_enum)
+        except Exception:
+            # Some backends can disassemble a reflection without exposing its identity.
+            return obj, targets[0], None
+        variant = Variant(str(obj), str(sid), str(stage_enum), str(entry), str(targets[0]))
+        return obj, targets[0], variant
 
-            target = targets[0]
-            try:
-                pipe_obj = pipe.GetGraphicsPipelineObject()
-            except Exception:
-                pipe_obj = None
-            try:
-                if stage_enum == rd.ShaderStage.Compute:
-                    pipe_obj = pipe.GetComputePipelineObject()
-            except Exception:
-                pass
+    @staticmethod
+    def _cacheable_variant(variant):
+        return (variant is not None and variant.entry not in ("", "None")
+                and all(v not in ("", "None", "0", "ResourceId::0") and "Null" not in v
+                        for v in (variant.pipeline, variant.shader_id)))
+
+    def _shader_disasm(self, controller, pipe, stage_enum, reflection, context=None):
+        try:
+            pipe_obj, target, variant = context or self._shader_context(controller, pipe, stage_enum)
 
             refl_obj = None
             try:
@@ -143,12 +152,12 @@ class ShaderSupportMixin:
             except Exception:
                 refl_obj = reflection
 
-            rid_text = str(getattr(refl_obj, "resourceId", "") or "")
-            cacheable = bool(rid_text and "Null" not in rid_text and rid_text != "ResourceId::0")
-            cache = self._ensure_capture_cache().setdefault("disasm_cache", {}) if cacheable else None
-            key = (str(pipe_obj), rid_text, str(target)) if cacheable else None
-            if cache is not None and key in cache:
-                return dict(cache[key])
+            cache = None
+            if self._cacheable_variant(variant):
+                cache = self._ensure_capture_cache()["shader_index"]
+                hit = cache.lookup(variant)
+                if hit is not None:
+                    return hit
 
             disasm = controller.DisassembleShader(pipe_obj, refl_obj, target)
             lines = [line for line in disasm.splitlines() if line.strip()]
@@ -159,7 +168,7 @@ class ShaderSupportMixin:
                 "error": None,
             }
             if cache is not None:
-                cache[key] = dict(result)
+                cache.remember(variant, result)
             return result
         except Exception as exc:
             return {

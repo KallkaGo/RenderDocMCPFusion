@@ -52,6 +52,14 @@ DEFINITIONS = [
     ("fetch_counters", "fetch_counters", "Fetch real GPU counter values and units.", schema({**RANGE, "counter_ids": field("array", items=UINT, minItems=1, maxItems=64, uniqueItems=True), "limit": field("integer", minimum=1, maximum=4096, default=256)}, ["counter_ids"])),
     ("get_action_timings", "get_action_timings", "Fetch the GPU duration counter. Unsupported hardware returns an explicit error.", schema({**RANGE, "limit": field("integer", minimum=1, maximum=4096, default=256)})),
     ("find_draws_by_shader", "find_draws_by_shader", "Find actual draws using a shader. Bounded scans return a continuation event.", schema({**SEARCH, "sid": RID, "stage": STAGE, "scan_limit": field("integer", minimum=1, maximum=4096, default=512)}, ["sid"])),
+    ("search_shaders", "search_shaders",
+     "Search disassembly for a case-insensitive literal in one stage (CS: dispatches). "
+     "Returns first matching line per variant per page. Follow next_after_eid even on empty pages; inspect errors.",
+     schema({**RANGE, "after_eid": UINT, "stage": STAGE,
+             "pattern": field("string", minLength=1, maxLength=128, pattern=r"\S"),
+             "limit": field("integer", minimum=1, maximum=32, default=8),
+             "scan_limit": field("integer", minimum=1, maximum=512, default=128),
+             "context_lines": field("integer", minimum=0, maximum=2, default=1)}, ["stage", "pattern"])),
     ("find_draws_by_resource", "find_draws_by_resource", "Find actual draw events from resource usage.", schema({**SEARCH, "rid": RID, "usage": field("string")}, ["rid"])),
     ("find_draws_by_texture", "find_draws_by_texture", "Find actual draw events that use a texture.", schema({**SEARCH, "rid": RID, "usage": field("string")}, ["rid"])),
     ("debug_vulkan_bindings", "debug_vulkan_bindings", "Inspect Vulkan descriptor binding evidence at an explicit event.", schema({"eid": EID, "stage": STAGE, "limit": field("integer", minimum=1, maximum=256, default=64)}, ["eid"])),
@@ -68,6 +76,11 @@ for _public, _native, _description, _spec in DEFINITIONS:
         _spec["properties"]["render_target"] = deepcopy(RID)
 
 GUI_EXTRA_SCHEMAS = {native: deepcopy(spec) for _, native, _, spec in DEFINITIONS}
+GUI_EXTRA_SCHEMAS["inspect_texture_usage"] = schema({
+    "rid": RID, **RANGE, "limit": field("integer", minimum=1, maximum=1000),
+    "timeline_only": field("boolean", description="Texture or buffer usage rows without binding contexts. Follow next_offset."),
+    "offset": UINT,
+}, ["rid"])
 for _export in ("export_drawcall", "export_to_unity"):
     GUI_EXTRA_SCHEMAS[_export]["required"].append("dest")
 for _method in ("get_shader_disasm", "get_shader_source", "get_shader_code"):

@@ -328,6 +328,8 @@ class ResourceSupportMixin:
 
     @staticmethod
     def _usage_kind(usage_name):
+        # "ResourceUsage." is the enum namespace, not a shader resource read.
+        usage_name = usage_name.split(".")[-1]
         write_tokens = [
             "RWResource",
             "ColorTarget",

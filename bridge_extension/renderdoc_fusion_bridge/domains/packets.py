@@ -198,6 +198,22 @@ class PacketServiceMixin:
             "meta": {"cap": "active", "truncated": len(reps) >= limit},
         }
 
+    def _packet_textures(self, controller, eid, collected, mode):
+        io = collected["io"]
+        expanded = mode == "all" or any((io.get(k) or {}).get("truncated")
+                                        for k in ("in_tex_meta", "out_uav_meta"))
+        pipe = controller.GetPipelineState()
+        pages = {}
+        for stage, shader in collected["pipe"]["sh"].items():
+            if not shader or (not expanded and stage not in ("ps", "cs")):
+                continue
+            try:
+                pages[stage] = self._texture_page(controller, pipe, eid, stage, self._stage_enum_from_name(stage))
+            except Exception as exc:
+                pages[stage] = {"eid": eid, "stage": stage, "textures": [],
+                                "complete": False, "errors": [str(exc)]}
+        return pages
+
     def get_draw_packet(self, params):
         if not self.ctx.IsCaptureLoaded():
             return self._no_capture()
@@ -225,6 +241,11 @@ class PacketServiceMixin:
 
         kind = self._action_type(action)
         include_shader_code = bool(params.get("include_shader_code", True))
+        mode = params.get("texture_stages")
+        if mode not in (None, "auto", "all"):
+            return self._analysis_envelope(code="invalid_params", message="Expected texture_stages auto or all")
+        self._ensure_capture_cache()
+        before = self._replay_seeks
         collected = {}
         def collect(controller):
             self._set_frame_event(controller, eid, force=False)
@@ -234,6 +255,8 @@ class PacketServiceMixin:
                 self._stage_enum_from_name(stage_name), include_code=include_shader_code)
             collected["io"] = self._collect_event_io_packet(controller, action, kind)
             collected["state"] = self._collect_fixed_function_state(controller, eid)
+            if mode:
+                collected["stage_textures"] = self._packet_textures(controller, eid, collected, mode)
         self._replay_invoke(collect)
 
         packet = {
@@ -250,13 +273,17 @@ class PacketServiceMixin:
             "io": collected.get("io"),
             "state": collected.get("state"),
         }
+        meta = {"cap": "active", "truncated": False}
+        if mode:
+            packet["stage_textures"] = collected["stage_textures"]
+            meta["replay_seeks"] = self._replay_seeks - before
 
         return {
             "ok": True,
             "mode": "summary",
             "data": packet,
             "err": None,
-            "meta": {"cap": "active", "truncated": False},
+            "meta": meta,
         }
 
     def _collect_children(self, eid, limit):
@@ -669,17 +696,18 @@ class PacketServiceMixin:
             packet["out_next_meta"]["truncated"] = len(unique_out_rids) > packet["out_next_meta"]["resource_cap"]
             for rid, rid_str in unique_out_rids[: packet["out_next_meta"]["resource_cap"]]:
                 try:
-                    usage_items = controller.GetUsage(rid)
-                except Exception:
+                    history, _ = self._usage_history(controller, rid)
+                except Exception as exc:
+                    packet["out_next_meta"]["truncated"] = True
+                    packet["out_next_meta"].setdefault("errors", []).append({"rid": rid_str, "error": str(exc)})
                     continue
-                for use in usage_items:
-                    if use.eventId <= eid:
-                        continue
+                start, _ = history.bounds(eid + 1, 0xffffffff)
+                for use in history.items[start:start + packet["out_next_meta"]["use_cap"]]:
                     downstream.append(
                         {
                             "src": rid_str,
-                            "eid": use.eventId,
-                            "usage": str(use.usage).split(".")[-1],
+                            "eid": use.eid,
+                            "usage": use.usage.split(".")[-1],
                         }
                     )
                     if len(downstream) >= packet["out_next_meta"]["use_cap"]:

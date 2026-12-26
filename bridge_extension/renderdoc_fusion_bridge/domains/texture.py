@@ -1,12 +1,47 @@
 """Texture inspection services."""
 
 from .inventory import binding_location
+from .analysis import _integer, _valid_resource
 
 
 class TextureServiceMixin:
+    def _texture_timeline(self, params):
+        try:
+            rid = params.get("rid")
+            if not _valid_resource(rid):
+                raise ValueError("A non-null rid is required")
+            minimum, maximum, _, limit = self._analysis_range(params, 128, 1000)
+            offset = _integer(params, "offset", 0)
+        except (TypeError, ValueError) as exc:
+            return self._analysis_envelope(code="invalid_params", message=str(exc))
+
+        def collect(controller):
+            # SRV/UAV inputs can also be buffers. Only the legacy detailed
+            # mode needs texture-specific metadata and binding contexts.
+            before = self._replay_seeks
+            resource = self._usage_resource(controller, rid, False)
+            if resource is None:
+                return self._analysis_envelope(code="resource_not_found", message="Resource not found")
+            try:
+                history, hit = self._usage_history(controller, resource.resourceId)
+            except Exception as exc:
+                return self._analysis_envelope(code="usage_failed", message=str(exc))
+            rows, count, cursor = history.page(minimum, maximum, offset, limit)
+            result = self._analysis_envelope(
+                {"rid": str(resource.resourceId), "items": rows, "offset": offset,
+                 "next_offset": cursor, "complete": cursor is None}, truncated=cursor is not None)
+            result["meta"].update(count=count, total_count=len(history.items),
+                                  usage_cache_hit=hit, replay_seeks=self._replay_seeks - before)
+            return result
+        return self._analysis_execute(collect)
+
     def inspect_texture_usage(self, params):
         if not self.ctx.IsCaptureLoaded():
             return self._no_capture()
+        if params.get("timeline_only"):
+            return self._texture_timeline(params)
+        if "offset" in params:
+            return self._analysis_envelope(code="invalid_params", message="offset requires timeline_only")
 
         rid = params.get("rid")
         name_filter = params.get("name")

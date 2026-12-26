@@ -12,6 +12,8 @@ import struct
 
 import renderdoc as rd
 
+from .shader_index import match_lines
+
 
 class _ReplayFatalError(RuntimeError):
     def __init__(self, code, message):
@@ -186,9 +188,13 @@ class AnalysisServiceMixin:
             finally:
                 if not fatal:
                     self._analysis_check_fatal(controller)
-                    if previous is not None:
+                    if previous is not None and (not callable(restore) or restore()):
+                        # Raw controller seeks bypass BridgeService._set_frame_event.
+                        self._replay_dirty = True
                         controller.SetFrameEvent(previous, False)
                         self._analysis_check_fatal(controller)
+                        self._last_replay_eid = previous
+                        self._replay_dirty = False
         try:
             self.ctx.Replay().BlockInvoke(collect)
         except _ReplayFatalError as exc:
@@ -387,28 +393,44 @@ class AnalysisServiceMixin:
         return self._analysis_execute(collect)
 
     def _analysis_find_resource(self, params, texture_only=False):
-        def collect(controller):
+        try:
             minimum, maximum, after, limit = self._analysis_range(params)
             rid = params.get("rid")
             if not _valid_resource(rid):
                 raise ValueError("A non-null rid is required")
-            resources = controller.GetTextures() if texture_only else controller.GetResources()
-            resource = next((r for r in resources if _rid_key(r.resourceId) == _rid_key(rid)), None)
+        except (ValueError, TypeError) as exc:
+            return self._analysis_envelope(code="invalid_params", message=str(exc))
+
+        def collect(controller):
+            resource = self._usage_resource(controller, rid, texture_only)
             if resource is None:
                 return self._analysis_envelope(code="resource_not_found", message="Resource not found: " + str(rid))
-            draws = {int(a.eventId): a for a in self._analysis_draws(controller)}
+            try:
+                history, hit = self._usage_history(controller, resource.resourceId)
+            except Exception as exc:
+                return self._analysis_envelope(code="usage_failed", message=str(exc))
+            start, end = history.bounds(max(minimum, after + 1), maximum)
+            draws = {}
             uses = {}
             usage_filter = str(params.get("usage", "")).lower()
-            for use in controller.GetUsage(resource.resourceId):
-                eid = int(use.eventId)
-                if eid in draws and minimum <= eid <= maximum and eid > after and (not usage_filter or usage_filter in str(use.usage).lower()):
-                    uses.setdefault(eid, []).append({"usage": str(use.usage), "view": str(getattr(use, "view", ""))})
-            selected = sorted(uses)[:limit]
+            for use in history.items[start:end]:
+                if usage_filter and usage_filter not in use.usage.lower():
+                    continue
+                eid = use.eid
+                if eid not in draws:
+                    action = self.ctx.GetAction(eid)
+                    if action is None or int(action.eventId) != eid or not action.flags & rd.ActionFlags.Drawcall:
+                        continue
+                    draws[eid] = action
+                uses.setdefault(eid, []).append({"usage": use.usage, "view": use.view})
+            selected = list(uses)[:limit]
             items = [dict(self._analysis_action(draws[eid]), usage=uses[eid]) for eid in selected]
             truncated = len(uses) > limit
-            return self._analysis_envelope({"rid": str(resource.resourceId), "source": "ReplayController.GetUsage",
-                                           "items": items, "count": len(items), "total": len(uses),
-                                           "next_after_eid": selected[-1] if truncated else None, "complete": not truncated}, truncated=truncated)
+            result = self._analysis_envelope({"rid": str(resource.resourceId), "source": "ReplayController.GetUsage",
+                                              "items": items, "count": len(items), "total": len(uses),
+                                              "next_after_eid": selected[-1] if truncated else None, "complete": not truncated}, truncated=truncated)
+            result["meta"]["usage_cache_hit"] = hit
+            return result
         return self._analysis_execute(collect)
 
     def find_draws_by_resource(self, params):
@@ -418,35 +440,133 @@ class AnalysisServiceMixin:
         return self._analysis_find_resource(params, texture_only=True)
 
     def find_draws_by_shader(self, params):
+        return self._scan_shader_events(params, search=False)
+
+    def search_shaders(self, params):
+        return self._scan_shader_events(params, search=True)
+
+    def _scan_shader_events(self, params, search):
+        stats = {"replay_seeks": 0, "disassemblies": 0}
+        # Exceptions escaping the Python replay callback need not propagate
+        # through BlockInvoke. Reject malformed requests before entering it.
+        try:
+            flag = rd.ActionFlags.Drawcall
+            if search:
+                minimum, maximum, after, limit = self._analysis_range(params, 8, 32)
+                scan_limit = _integer(params, "scan_limit", 128, 1, 512)
+                context = _integer(params, "context_lines", 1, 0, 2)
+                pattern = params.get("pattern")
+                if not isinstance(pattern, str) or not pattern.strip() or len(pattern) > 128:
+                    raise ValueError("pattern must be 1-128 characters and not blank")
+                needle = pattern.casefold()
+                name, stage = self._analysis_stage(params["stage"])
+                if name == "CS":
+                    flag = rd.ActionFlags.Dispatch
+                seen = set()
+            else:
+                minimum, maximum, after, limit = self._analysis_range(params)
+                scan_limit = _integer(params, "scan_limit", 512, 1, 4096)
+                sid = params.get("sid")
+                if not _valid_resource(sid):
+                    raise ValueError("A non-null sid is required")
+                stages = ([self._analysis_stage(params["stage"])] if params.get("stage") else
+                          [self._analysis_stage(s) for s in ("VS", "HS", "DS", "GS", "PS")])
+        except (ValueError, TypeError, KeyError) as exc:
+            return self._analysis_envelope(code="invalid_params", message=str(exc))
+
         def collect(controller):
-            minimum, maximum, after, limit = self._analysis_range(params)
-            scan_limit = _integer(params, "scan_limit", 512, 1, 4096)
-            sid = params.get("sid")
-            if not _valid_resource(sid):
-                raise ValueError("A non-null sid is required")
-            stages = [self._analysis_stage(params["stage"])] if params.get("stage") else [self._analysis_stage(s) for s in ("VS", "HS", "DS", "GS", "PS")]
-            candidates = [a for a in self._analysis_draws(controller) if minimum <= int(a.eventId) <= maximum and int(a.eventId) > after]
+            index = self._ensure_capture_cache()["shader_index"]
+            candidates, total = index.candidates(controller, flag, minimum, maximum, after, scan_limit)
             items, errors, scanned = [], [], 0
-            for action in candidates[:scan_limit]:
+            for eid in candidates:
                 scanned += 1
+                pipe = None
+
+                def pipeline():
+                    nonlocal pipe
+                    if pipe is None:
+                        stats["replay_seeks"] += 1
+                        controller.SetFrameEvent(eid, False)
+                        self._analysis_check_fatal(controller)
+                        pipe = controller.GetPipelineState()
+                    return pipe
+
                 try:
-                    controller.SetFrameEvent(int(action.eventId), False)
-                    self._analysis_check_fatal(controller)
-                    pipe = controller.GetPipelineState()
-                    matches = [name for name, stage in stages if _rid_key(pipe.GetShader(stage)) == _rid_key(sid)]
-                    if matches:
-                        items.append(dict(self._analysis_action(action), stages=matches))
-                        if len(items) >= limit:
-                            break
+                    if search:
+                        hit = self._search_shader_event(controller, index, eid, name, stage,
+                                                        pipeline, seen, needle, context, stats)
+                        if hit is not None:
+                            items.append(hit)
+                    else:
+                        matches = []
+                        for short, enum in stages:
+                            bound = self._shader_id(index, eid, short, enum, pipeline)
+                            if bound and _rid_key(bound) == _rid_key(sid):
+                                matches.append(short)
+                        if matches:
+                            items.append(dict(self._analysis_action(self.ctx.GetAction(eid)), stages=matches))
+                    if len(items) >= limit:
+                        break
                 except _ReplayFatalError:
                     raise
                 except Exception as exc:
-                    errors.append({"eid": int(action.eventId), "error": str(exc)})
-            truncated = scanned < len(candidates)
-            return self._analysis_envelope({"sid": str(sid), "items": items, "count": len(items), "scanned": scanned,
-                                           "next_after_eid": int(candidates[scanned - 1].eventId) if truncated and scanned else None,
-                                           "errors": errors, "complete": not truncated and not errors}, truncated=truncated)
-        return self._analysis_execute(collect, restore=True)
+                    errors.append({"eid": eid, "error": str(exc)})
+            truncated = scanned < total
+            data = {"items": items, "count": len(items), "scanned": scanned,
+                    "next_after_eid": candidates[scanned - 1] if truncated else None,
+                    "errors": errors, "complete": not truncated and not errors}
+            if search:
+                data.update(stage=name.lower(), pattern=pattern)
+            else:
+                data["sid"] = str(sid)
+            response = self._analysis_envelope(data, truncated=truncated)
+            response["meta"].update(stats)
+            return response
+
+        return self._analysis_execute(collect, restore=lambda: stats["replay_seeks"] > 0)
+
+    @staticmethod
+    def _shader_id(index, eid, name, stage, pipeline):
+        slot = (eid, name)
+        if slot not in index.ids:
+            shader = pipeline().GetShader(stage)
+            index.ids[slot] = str(shader) if _valid_resource(shader) else None
+        return index.ids[slot]
+
+    def _search_shader_event(self, controller, index, eid, name, stage, pipeline, seen, needle, context, stats):
+        sid = self._shader_id(index, eid, name, stage, pipeline)
+        if not sid:
+            return None
+        slot = (eid, name)
+        variant = index.variants.get(slot)
+        if variant in seen:
+            return None
+        code = index.lookup(variant)
+        if code is None:
+            pipe = pipeline()
+            identity = self._shader_context(controller, pipe, stage)
+            variant = identity[2]
+            if self._cacheable_variant(variant):
+                index.variants[slot] = variant
+                if variant in seen:
+                    return None
+                code = index.lookup(variant)
+            if code is None:
+                reflection = pipe.GetShaderReflection(stage)
+                if reflection is None:
+                    raise ValueError("Shader reflection unavailable")
+                stats["disassemblies"] += 1
+                code = self._shader_disasm(controller, pipe, stage, reflection, context=identity)
+                if code.get("error") or not code.get("text"):
+                    raise ValueError(code.get("error") or "Empty shader disassembly")
+        if self._cacheable_variant(variant):
+            seen.add(variant)
+        hit = match_lines(code["text"], needle, context)
+        if hit is not None:
+            hit.update(eid=eid, shader_id=sid, stage=name.lower(), type="Dispatch" if name == "CS" else "Draw",
+                       pipeline=variant.pipeline if variant else None, entry=variant.entry if variant else None,
+                       target=code["target"])
+        return hit
 
     def analyze_lighting(self, params):
         def collect(controller):

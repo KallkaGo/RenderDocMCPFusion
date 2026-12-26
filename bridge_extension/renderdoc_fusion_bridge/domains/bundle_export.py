@@ -136,6 +136,11 @@ class BundleExportServiceMixin:
                                    "role": self._bundle_role(name + " " + resource_name), "role_inferred": True})
         return result
 
+    def _texture_page(self, controller, pipe, eid, stage, stage_enum):
+        errors = []
+        textures = self._bundle_texture_bindings(controller, pipe, stage, stage_enum, errors)
+        return {"eid": eid, "stage": stage, "textures": textures, "errors": errors, "complete": not errors}
+
     def get_bound_textures(self, params):
         if not self.ctx.IsCaptureLoaded():
             return self._no_capture()
@@ -147,13 +152,10 @@ class BundleExportServiceMixin:
                 return self._bundle_reply(error="Unsupported stage", code="bad_stage")
             if self.ctx.GetAction(eid) is None:
                 return self._bundle_reply(error="Event not found", code="bad_event")
-            result = []
-            errors = []
             def collect(controller):
                 self._set_frame_event(controller, eid, force=False)
-                result.extend(self._bundle_texture_bindings(controller, controller.GetPipelineState(), stage, stage_enum, errors))
-            self._replay_invoke(collect)
-            return self._bundle_reply({"eid": eid, "stage": stage, "textures": result, "errors": errors, "complete": not errors})
+                return self._texture_page(controller, controller.GetPipelineState(), eid, stage, stage_enum)
+            return self._bundle_reply(self._replay_invoke(collect))
         except Exception as exc:
             if exc.__class__.__name__ == "ReplayFatalBridgeError":
                 raise
