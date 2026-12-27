@@ -6,8 +6,9 @@ import unittest
 from check_gui_exports import FIXTURE, ROOT, GuiReplay
 from renderdoc_mcp_fusion.errors import FusionError
 
-sys.path.insert(0, str(ROOT / "bridge_extension/renderdoc_fusion_bridge/domains"))
-from usage_index import UsageIndex
+sys.path.insert(0, str(ROOT / "bridge_extension/renderdoc_fusion_bridge"))
+from domains.base import BridgeService
+from domains.usage_index import UsageIndex
 
 
 def use(eid, name):
@@ -49,6 +50,35 @@ class HistoryTests(unittest.TestCase):
         self.assertFalse(cache.read(ctrl, "b", kind)[1])
 
 
+class ReplayPositionTests(unittest.TestCase):
+    def test_only_coalesce_reads_inside_one_replay_callback(self):
+        controller = SimpleNamespace(eid=None)
+        calls, replays = [], []
+
+        def select(eid, force):
+            calls.append((eid, force))
+            # RenderDoc skips the GPU replay if the controller is already there.
+            if force or controller.eid != eid:
+                controller.eid = eid
+                replays.append(eid)
+
+        controller.SetFrameEvent = select
+        replay = SimpleNamespace(BlockInvoke=lambda fn: fn(controller))
+        bridge = BridgeService(SimpleNamespace(Replay=lambda: replay, CurEvent=lambda: 11))
+
+        def read(ctrl):
+            bridge._set_frame_event(ctrl, 11)
+            bridge._set_frame_event(ctrl, 11)  # Pipeline and shader in one packet.
+            return ctrl.eid
+
+        self.assertEqual(bridge._replay_invoke(read), 11)
+        controller.SetFrameEvent(5, False)  # GUI selection and bridge memory still say 11.
+        self.assertEqual(bridge._replay_invoke(read), 11)
+        self.assertEqual(bridge._replay_invoke(read), 11)
+        self.assertEqual(calls, [(11, True), (5, False), (11, False), (11, False)])
+        self.assertEqual(replays, [11, 5, 11])
+
+
 class Queries(GuiReplay):
     async def query(self, name, **args):
         return (await self.router.execute(name, args))["data"]
@@ -75,6 +105,22 @@ class Queries(GuiReplay):
         for stage, page in pages.items():
             direct = await self.query("get_bound_textures", event_id=11, stage=stage)
             self.assertEqual(page, direct["data"])
+
+    async def test_first_batch_binding_after_buffer_export(self):
+        args = dict(event_id=11, texture_stages="auto")
+        expected = (await self.query("get_bindings", **args))["result"]["data"]
+        self.assertIn("ps", expected["pipe"]["sh"])
+        # Buffer export positions the shared controller without selecting a GUI event.
+        await self.query("export_buffer", event_id=5, resource_id="ResourceId::102", offset=0, length=16,
+                         output_path=str(self.out / "early.bin"), compute_hash=False)
+        batch = await self.query("batch_query", queries=[dict(tool="get_bindings", arguments=args)] * 2)
+        self.assertEqual(batch["transport"], "gui_native_batch")
+        self.assertEqual(batch["succeeded"], 2)
+        for item in batch["items"]:
+            packet = item["data"]["result"]
+            self.assertEqual(packet["data"]["pipe"]["sh"], expected["pipe"]["sh"])
+            self.assertEqual(packet["data"], expected)
+            self.assertEqual(packet["meta"]["replay_seeks"], 1)
 
     async def test_usage_timeline(self):
         tool = "inspect_texture_usage"

@@ -120,6 +120,10 @@ class BridgeService:
         """Run one UI replay invocation and surface native replay failures."""
         result = [None]; failure = [None]
         def invoke(controller):
+            # GUI actions and raw exports can move the controller between BlockInvokes.
+            # Coalesce only within this callback; SetFrameEvent(eid, False) lets
+            # RenderDoc skip the replay if the event really is still current.
+            self._last_replay_eid = None
             try:
                 from .analysis import replay_failure
                 failure[0] = replay_failure(controller)
