@@ -1,6 +1,6 @@
 # RenderDoc MCP Fusion
 
-让 AI 通过 MCP 分析本机已有的 RenderDoc 抓帧（`.rdc`）。你可以排查绘制和像素问题、查看着色器与资源绑定、测量 GPU 耗时，或导出网格、纹理和 Unity 导入包。
+让 AI 分析本机已有的 RenderDoc 抓帧（`.rdc`）。Fusion 0.1.0 提供 [50 个 MCP 工具](#工具与输出)，可以排查绘制和像素问题、查看着色器与资源绑定、测量 GPU 耗时，或导出网格、纹理和 Unity 导入包。
 
 ## 快速开始
 
@@ -32,30 +32,62 @@ python -m renderdoc_mcp_fusion --print-config
 
 ## 工具与输出
 
-<details>
-<summary>查看 Fusion 0.1.0 的 50 个 MCP 工具</summary>
+可以直接向 AI 描述问题，不必记住工具名。下表中，**通用**表示 GUI 和 headless 都支持，但返回的细节可能不同。
 
-| 用途 | 工具 |
-| --- | --- |
-| 服务和捕获状态 | `get_backend_status`、`list_instances`、`get_capture_status` |
-| 查找、打开和释放抓帧 | `list_captures`、`open_capture`、`release_capture` |
-| 查询帧和绘制 | `list_draws`、`get_frame_summary`、`get_draw_call_details`、`get_pipeline_state`、`batch_query` |
-| 查询着色器和绑定 | `get_shader_info`、`search_shaders`、`get_bindings`、`get_bound_textures`、`get_cbuffer_data`、`debug_vulkan_bindings` |
-| 查询资源 | `get_textures`、`get_buffers`、`get_resources`、`get_texture_info`、`get_texture_data`、`get_buffer_contents` |
-| 查询像素和调试 | `pick_pixel`、`get_texture_minmax`、`pixel_history`、`debug_pixel`、`debug_vertex`、`get_post_vs_data`、`get_debug_messages` |
-| 单帧诊断与证据 | `diagnose_draw`、`probe_pixels`、`get_descriptor_access`、`read_result` |
-| 分析绘制 | `analyze_lighting`、`identify_drawcalls`、`find_draws_by_shader`、`find_draws_by_texture`、`find_draws_by_resource` |
-| 查询 GPU 性能 | `enumerate_counters`、`fetch_counters`、`get_action_timings` |
-| 导出数据 | `export_buffer`、`export_texture`、`export_mesh`、`export_render_target` |
-| 导出绘制包 | `export_drawcall`、`export_to_unity` |
-| 访问允许的后端接口 | `list_backend_tools`、`call_backend_tool` |
+### 打开抓帧与定位绘制
 
-</details>
+| 任务 | 用哪个工具 | 模式 |
+| --- | --- | --- |
+| 查找抓帧 | `list_captures` 列出指定目录下的 RDC 文件 | 无需回放 |
+| 检查服务和窗口 | `get_backend_status` 查看服务状态，`list_instances` 列出回放实例和可复用窗口 | 无需回放 |
+| 管理抓帧 | `open_capture` 打开文件，`get_capture_status` 确认状态，`release_capture` 释放当前连接的句柄 | 通用 |
+| 找到绘制事件 | `get_frame_summary` 查看一帧中的渲染 Pass，`list_draws` 列出事件和编号 | 通用 |
+| 查看管线 | `get_pipeline_state` 读取指定事件的管线状态 | 通用 |
+| 判断哪次绘制改变了画面 | `identify_drawcalls` 比较绘制前后的渲染目标，`get_draw_call_details` 查看单次绘制及其绑定 | GUI |
+| 批量查询 | `batch_query` 一次执行多项只读查询 | 通用 |
+| 使用后端原生功能 | `list_backend_tools` 列出可用接口，`call_backend_tool` 调用其中一项 | 通用 |
 
-- **共享抓帧**：多个客户端共用本地服务。每个连接都要通过 `open_capture` 获取自己的 `capture_id`。重连或遇到 `SESSION_LOST` 时重新打开抓帧。
-- **选择窗口**：若同一抓帧有多个匹配窗口，用 `list_instances` 查看窗口，再指定 `window_id` 打开。
-- **性能计数器**：可用的计数器取决于回放设备。读取 D3D12 计数器需要启用开发者模式。
-- **导出文件**：默认写入 `%LOCALAPPDATA%\RenderDocMCPFusion\artifacts`，可用 `RENDERDOC_FUSION_OUTPUT_DIR` 更改。指定输出路径时请使用新路径，程序不会覆盖已有文件。
+每个连接都要获取自己的 `capture_id`。同一抓帧有多个匹配窗口时，用 `window_id` 指定窗口。重连或遇到 `SESSION_LOST` 时重新打开抓帧。
+
+### 着色器、纹理与缓冲区
+
+| 任务 | 用哪个工具 | 模式 |
+| --- | --- | --- |
+| 查看着色器 | `get_shader_info` 读取反射信息或反汇编；GUI 还可读取抓帧中包含的源码 | 通用 |
+| 从代码找到绘制 | `search_shaders` 搜索反汇编文本，`find_draws_by_shader` 按着色器 ID 反查绘制 | GUI |
+| 查看资源绑定 | `get_bindings` 查看实际绑定（GUI）或资源声明（headless） | 通用 |
+| 检查着色器输入 | `get_bound_textures` 查看各阶段绑定的纹理，`get_cbuffer_data` 读取常量缓冲区的值 | GUI |
+| 检查描述符 | `get_descriptor_access` 查看槽位对应的资源，`debug_vulkan_bindings` 检查 Vulkan 绑定。仅凭绑定不能确定某个像素实际采样了哪张纹理 | GUI |
+| 排查光照 | `analyze_lighting` 根据着色器和常量推断光照模型与纹理用途 | GUI |
+| 浏览资源 | `get_resources` 列出资源，`get_textures` 和 `get_buffers` 分别列出纹理和缓冲区 | 通用 |
+| 检查纹理 | `get_texture_info` 查看尺寸和格式，`get_texture_minmax` 查看各通道的取值范围 | 通用 |
+| 查找使用某个资源的绘制 | `find_draws_by_texture` 按纹理查找，`find_draws_by_resource` 按资源查找 | 通用 |
+| 读取原始数据 | `get_texture_data` 读取纹理字节，`get_buffer_contents` 读取缓冲区片段 | GUI |
+
+### 绘制诊断与像素调试
+
+| 任务 | 用哪个工具 | 模式 |
+| --- | --- | --- |
+| 排查绘制未显示的原因 | `diagnose_draw` 检查输出目标、像素覆盖以及深度和模板测试结果 | GUI |
+| 追踪一个像素 | `pick_pixel` 读取像素值，`pixel_history` 查看修改历史和测试失败记录 | GUI |
+| 比较多个位置 | `probe_pixels` 一次读取多个点的像素值和修改历史 | GUI |
+| 跟踪着色器执行 | `debug_pixel` 调试像素着色器，`debug_vertex` 调试顶点着色器 | GUI |
+| 检查顶点变换 | `get_post_vs_data` 查看变换后网格的拓扑和缓冲区布局 | GUI |
+| 查看调试消息 | `get_debug_messages` 读取抓帧中的调试和验证消息 | 通用 |
+| 展开已保存的结果 | `read_result` 读取当前抓帧句柄下已保留的查询明细，无需重新回放 | GUI |
+
+### GPU 性能与导出
+
+| 任务 | 用哪个工具 | 模式 |
+| --- | --- | --- |
+| 找出耗时较长的事件 | `get_action_timings` 读取各事件的 GPU 耗时 | GUI |
+| 测量 GPU 指标 | `enumerate_counters` 列出设备支持的计数器，`fetch_counters` 读取数值和单位 | GUI |
+| 导出单项资源 | `export_texture` 保存纹理，`export_buffer` 保存缓冲区，`export_mesh` 保存变换后的网格 | 通用 |
+| 导出渲染目标 | `export_render_target` 将指定颜色目标保存为 PNG | headless |
+| 导出一次绘制 | `export_drawcall` 打包着色器、纹理、管线状态和可用网格 | GUI |
+| 导入 Unity | `export_to_unity` 生成包含 OBJ、纹理和编辑器导入脚本的资源包 | GUI |
+
+读取 D3D12 性能计数器需要启用 Windows 开发者模式。导出文件默认写入 `%LOCALAPPDATA%\RenderDocMCPFusion\artifacts`，可用 `RENDERDOC_FUSION_OUTPUT_DIR` 更改。程序不会覆盖已有文件。
 
 ## 更新
 
