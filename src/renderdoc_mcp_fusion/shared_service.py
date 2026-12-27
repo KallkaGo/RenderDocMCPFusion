@@ -1,4 +1,4 @@
-"""Ensure one detached local Hub, kept alive by stdio connector leases.
+"""Ensure one detached local Hub, kept alive by registered stdio connector processes.
 
 The public health endpoint identifies an instance. Its private state file also
 holds the credential required for MCP/control calls. These are local same-user
@@ -143,15 +143,19 @@ def record_liveness(config, record):
     return "live"
 
 
-def update_connector(record, client_id, *, release=False):
-    """Refresh or release one connector lease on an existing Hub only."""
+def update_connector(record, client_id, *, release=False, config=None):
+    """Register the calling process once, or release its registration."""
     if not _valid_record(record):
         raise ValueError("Unrecognized private Hub record")
     if not isinstance(client_id, str) or not INSTANCE_ID.fullmatch(client_id):
         raise ValueError("Invalid connector identity")
+    body = {"client_id": client_id, "action": "release" if release else "register"}
+    if not release:
+        with _process_ref(config or Config.from_environment(), os.getpid()) as process:
+            body.update(pid=process.pid, process_token=process.creation_token)
     request = urllib.request.Request(
         "http://127.0.0.1:%s/connectors" % record["port"],
-        data=json.dumps({"client_id": client_id, "action": "release" if release else "heartbeat"}).encode("utf-8"),
+        data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + record["token"]},
         method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
@@ -160,11 +164,42 @@ def update_connector(record, client_id, *, release=False):
 
 
 def _process_ref(config, pid, token=None):
+    if os.name != "nt":
+        return _ProcRef(pid, token)
     path = config.root / "bridge_extension" / "process_lifecycle.py"
     spec = importlib.util.spec_from_file_location("fusion_shared_process", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.ProcessRef.open(pid, expected_creation_token=token)
+
+
+class _ProcRef:
+    """Keep the existing Linux development path tied to /proc start time."""
+    def __init__(self, pid, token):
+        self.pid = pid
+        self._stat = Path("/proc") / str(pid) / "stat"
+        self.creation_token = self._read()[19].decode("ascii")
+        if token is not None and token != self.creation_token:
+            raise ValueError("Connector process changed")
+
+    def _read(self):
+        return self._stat.read_bytes().rsplit(b")", 1)[1].split()
+
+    def exited(self):
+        try:
+            fields = self._read()
+        except (ProcessLookupError, FileNotFoundError):
+            return True
+        return fields[0] in (b"Z", b"X") or fields[19].decode("ascii") != self.creation_token
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
 
 def process_is_running(config, record):
@@ -183,13 +218,18 @@ def process_is_running(config, record):
             return False
         except (OSError, ValueError, IndexError):
             return None
-    if not record.get("process_token"):
+    return process_identity_running(config, record["pid"], record.get("process_token"))
+
+
+def process_identity_running(config, pid, creation_time):
+    """A missing process or a reused PID proves exit; an access error does not."""
+    if not creation_time:
         return None
     ref = None
     try:
-        ref = _process_ref(config, record["pid"], record["process_token"])
+        ref = _process_ref(config, pid, creation_time)
         return not ref.exited()
-    except ValueError:
+    except (ValueError, ProcessLookupError):
         return False
     except OSError as exc:
         return False if getattr(exc, "winerror", None) in (87, 1168) else None
@@ -414,7 +454,7 @@ def ensure_service(config, client_id=None):
             if record_is_live(record):
                 _require_compatible(config, record)
                 if client_id is not None:
-                    update_connector(record, client_id)
+                    update_connector(record, client_id, config=config)
                 return record
             if process_is_running(config, record) is not False:
                 _require_compatible(config, record)
@@ -440,7 +480,7 @@ def ensure_service(config, client_id=None):
                         # A previous launcher may have died before its detached
                         # Hub published. The lifetime lock still kept it unique.
                         if client_id is not None:
-                            update_connector(record, client_id)
+                            update_connector(record, client_id, config=config)
                         return record
                 if process.poll() is not None and not _runtime_lock_held(config):
                     raise RuntimeError("Shared Hub failed to start; inspect " + str(log_path))
@@ -521,7 +561,7 @@ async def _serve_service(config, spec, *, router_factory=None, reap_interval=1.0
         from .shared_router import SharedRouter
         router_factory = SharedRouter
     from .connector_leases import ConnectorLeases
-    leases = ConnectorLeases()
+    leases = ConnectorLeases(lambda pid, token: _process_ref(config, pid, token))
     try:
         router = router_factory(config)
     except BaseException:

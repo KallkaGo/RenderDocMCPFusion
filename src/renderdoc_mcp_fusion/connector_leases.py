@@ -1,8 +1,5 @@
-"""Keep the shared service alive while MCP connectors send heartbeats.
-
-Call this registry from the service's single asyncio thread. All methods are
-synchronous; callers from other threads must serialize access.
-"""
+"""Process-backed connector registrations. Owned by the Hub event loop."""
+import logging
 import math
 import re
 import time
@@ -17,85 +14,101 @@ def _validate_client_id(client_id):
 
 
 class ConnectorLeases:
-    """Track connector heartbeats and an idle shutdown grace period."""
+    """Each registration lasts until explicit release or confirmed process exit."""
 
-    def __init__(self, clock=time.monotonic, lease_timeout=30.0, grace_period=60.0):
-        if not math.isfinite(lease_timeout) or lease_timeout <= 0:
-            raise ValueError("Connector lease timeout must be positive and finite")
+    def __init__(self, open_process, clock=time.monotonic, grace_period=60.0):
         if not math.isfinite(grace_period) or grace_period < 0:
             raise ValueError("Shutdown grace period must be nonnegative and finite")
+        self._open_process = open_process
         self._clock = clock
-        self._lease_timeout = lease_timeout
         self._grace_period = grace_period
-        self._leases = {}
+        self._processes = {}
         self.on_disconnect = None
         self._empty_since = clock()
         self._closed = False
 
-    def _expire(self, now):
-        expired = [client_id for client_id, deadline in self._leases.items()
-                   if deadline <= now]
-        last_expiry = None
-        for client_id in expired:
-            deadline = self._leases.pop(client_id)
-            if self.on_disconnect:
-                self.on_disconnect(client_id)
-            last_expiry = deadline if last_expiry is None else max(last_expiry, deadline)
-        if last_expiry is not None and not self._leases:
-            # A delayed poll must not give dead connectors extra grace time.
-            self._empty_since = last_expiry
-
-    def register(self, client_id):
-        """Create or refresh a lease and cancel the idle shutdown countdown."""
-        if self._closed:
-            raise RuntimeError("Connector lease registry is closed")
+    def registered(self, client_id):
         _validate_client_id(client_id)
-        now = self._clock()
-        self._expire(now)
-        self._leases[client_id] = now + self._lease_timeout
+        return client_id in self._processes
+
+    def register_legacy(self, client_id, pid):
+        # The PID belongs to the client endpoint; confirm its creation identity
+        # when opening the persistent handle, just as for a new connector.
+        with self._open_process(pid, None) as ref:
+            self.register(client_id, pid, ref.creation_token)
+
+    def register(self, client_id, pid, process_token):
+        if self._closed:
+            raise RuntimeError("Connector registry is closed")
+        _validate_client_id(client_id)
+        if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+            raise ValueError("Invalid connector PID")
+        if not isinstance(process_token, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", process_token):
+            raise ValueError("Invalid connector creation token")
+        current = self._processes.get(client_id)
+        if current is not None:
+            if (current.pid, current.creation_token) != (pid, process_token):
+                raise ValueError("Connector identity changed")
+            return
+        process = self._open_process(pid, process_token)
+        try:
+            if process.exited():
+                raise ValueError("Connector already exited")
+        except BaseException:
+            process.close()
+            raise
+        self._processes[client_id] = process
         self._empty_since = None
 
     def unregister(self, client_id):
-        """Remove a lease; repeated removal never restarts the countdown."""
+        """Repeated removal never restarts the shutdown countdown."""
         _validate_client_id(client_id)
-        now = self._clock()
-        self._expire(now)
-        if client_id in self._leases:
-            del self._leases[client_id]
+        process = self._processes.pop(client_id, None)
+        if process is None:
+            return
+        if not self._processes:
+            self._empty_since = self._clock()
+        try:
+            process.close()
+        finally:
             if self.on_disconnect:
                 self.on_disconnect(client_id)
-            if not self._leases:
-                self._empty_since = now
 
     def poll(self):
-        """Expire leases whose connectors missed their heartbeat deadline."""
-        self._expire(self._clock())
+        """Non-blocking kernel waits, from the existing Hub supervisor only."""
+        for client_id, process in list(self._processes.items()):
+            try:
+                exited = process.exited()
+            except OSError:
+                # Failure to inspect a held handle is not evidence of death.
+                continue
+            if exited:
+                self.unregister(client_id)
 
     @property
     def should_exit(self):
-        now = self._clock()
-        self._expire(now)
-        return self._closed or (not self._leases
-                                and now >= self._empty_since + self._grace_period)
+        return self._closed or (not self._processes and
+                                self._clock() >= self._empty_since + self._grace_period)
 
     def status(self):
-        """Return lifetime counts and timers without exposing connector IDs."""
-        now = self._clock()
-        self._expire(now)
         remaining = None
         if self._closed:
             remaining = 0.0
-        elif not self._leases:
-            remaining = max(0.0, self._empty_since + self._grace_period - now)
+        elif not self._processes:
+            remaining = max(0.0, self._empty_since + self._grace_period - self._clock())
         return {
             "lifetime": "mcp_connectors",
-            "connector_count": len(self._leases),
-            "lease_timeout_seconds": self._lease_timeout,
+            "connector_count": len(self._processes),
+            "connector_watch": "process",
+            "lease_timeout_seconds": None,
             "shutdown_grace_seconds": self._grace_period,
             "shutdown_in_seconds": remaining,
         }
 
     def close(self):
-        """Release all leases exactly once and reject further registration."""
         self._closed = True
-        self._leases.clear()
+        for client_id in list(self._processes):
+            try:
+                self.unregister(client_id)
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to release a connector registration")

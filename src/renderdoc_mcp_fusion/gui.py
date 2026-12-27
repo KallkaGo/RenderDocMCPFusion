@@ -74,7 +74,7 @@ class GuiBackend:
         self._process_refs = []
         self._watch_active = False
         self._process_helpers = None
-        self.window_id = None
+        self._instance = None
         self.epoch = 0
         self.launch_status = None
         self._start_task = None
@@ -95,15 +95,18 @@ class GuiBackend:
                 and executable.is_file())
 
     @property
+    def window_id(self):
+        return self._instance.bridge_id if self._instance is not None else None
+
+    @property
     def alive(self):
-        if self.window_id is None or self.process_has_exited():
-            return False
-        connected = getattr(self.client, "is_connected", lambda _w=None: False)(self.window_id)
-        return bool(connected or self.client.available(self.window_id))
+        # Heartbeats advertise windows for discovery. The pinned process
+        # guards an existing session; the request itself checks the bridge.
+        return self._instance is not None and self._watch_active and not self.process_has_exited()
 
     @property
     def supports_inline_capture_check(self):
-        return bool(self.window_id and getattr(self.client, "supports_inline_capture_check", lambda _w=None: False)(self.window_id))
+        return self._instance is not None and self._instance.supports_inline_capture_check
 
     def windows(self):
         windows = []
@@ -154,6 +157,12 @@ class GuiBackend:
             # Failure to inspect a process is never proof that it exited.
             return False
 
+    def window_identity(self):
+        if not self._watch_active or self._instance is None:
+            return None
+        return {"window_id": self.window_id, "pid": self._process_ref.pid,
+                "creation_time": self._process_ref.creation_token}
+
     def lifecycle_status(self):
         return {"synchronization": "observe_gui_exit",
             "monitored_pid": self._process_ref.pid if self._watch_active and self._process_ref else None,
@@ -195,7 +204,7 @@ class GuiBackend:
                 self.client = self._client_at(instance.ipc_dir.parent.parent)
             else:
                 self.client = self._external_client
-            self.window_id = instance.bridge_id
+            self._instance = instance
             self.epoch += 1
             return True
         return False
@@ -323,19 +332,18 @@ class GuiBackend:
     async def call(self, name, arguments, *, expected_capture_path=None):
         if expected_capture_path is None:
             expected_capture_path = self._expected_capture_path
-        if self.window_id is None:
+        if self._instance is None or not self._watch_active:
             raise BackendTransportError("SESSION_LOST", "No Fusion GUI window is selected")
-        window_id = self.window_id
-        client, process = self.client, self._process_ref
+        client, instance, process = self.client, self._instance, self._process_ref
         pending = asyncio.get_running_loop().run_in_executor(self._executor,
-            lambda: client.call(name, arguments, window_id=window_id,
-                                process_exited=process.exited if process else None,
+            lambda: client.call(name, arguments, bound_instance=instance,
+                                process_exited=process.exited,
                                 **({"expected_capture_path": expected_capture_path} if expected_capture_path is not None else {})))
         try:
             result = await asyncio.shield(pending)
         except asyncio.CancelledError:
             self.epoch += 1
-            self.window_id = None
+            self._instance = None
             # A GUI replay call cannot be forcibly canceled. Drain the bounded
             # bridge call before releasing the gateway's serialization lock.
             try:
@@ -348,21 +356,21 @@ class GuiBackend:
                 raise FusionError("UNSUPPORTED_OPERATION",
                     "This GUI window has an older bridge. Open a new window with the updated Fusion bridge.") from exc
             self.epoch += 1
-            self.window_id = None
+            self._instance = None
             raise BackendTransportError("GUI_TRANSPORT", "GUI bridge connection failed; open the capture again", str(exc)) from exc
         if not isinstance(result, dict) or "ok" not in result:
             self.epoch += 1
-            self.window_id = None
+            self._instance = None
             raise BackendTransportError("GUI_PROTOCOL", "GUI returned an invalid result envelope")
         if not result["ok"]:
             if (result.get("err") or {}).get("code") == "capture_changed":
                 self.epoch += 1
-                self.window_id = None
+                self._instance = None
                 getattr(client, "close", lambda: None)()
                 raise FusionError("CAPTURE_CHANGED", "The GUI changed capture; open the intended capture again", result.get("err"))
             if (result.get("err") or {}).get("code") == "replay_fatal_error":
                 self.epoch += 1
-                self.window_id = None
+                self._instance = None
                 raise FusionError("SESSION_LOST", "Native replay failed; open the capture again in a new GUI window", result.get("err"))
             error = result.get("err") or {}
             if error.get("code") in {"STALE_EVIDENCE", "TARGET_MISMATCH", "invalid_params"}:
@@ -390,5 +398,5 @@ class GuiBackend:
         self._process_ref = None
         self._launch_records.clear()
         self._start_task = None
-        self.window_id = None
+        self._instance = None
         self.epoch += 1

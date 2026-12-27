@@ -11,6 +11,7 @@ from .client_context import current_client
 from .errors import BackendTransportError, FusionError, require
 from .gui import recoverable_windows
 from .router import Router, path_identity, validate_export
+from .shared_service import process_identity_running
 from .extended_api import PUBLIC_TO_NATIVE, list_capture_files
 from .result_views import MODULES, Snapshots, project, validate_view
 
@@ -206,6 +207,8 @@ class SharedRouter:
             return entry
         invalid = self._invalid_handles.get(capture_id)
         if invalid and invalid[0] == caller:
+            if invalid[1] == "GUI_EXITED":
+                raise FusionError("CAPTURE_CHANGED", "The GUI process exited", {"gui_exited": True})
             raise FusionError(invalid[1], "Capture handle expired or changed; explicitly open the capture again")
         raise FusionError("CAPTURE_NOT_FOUND", "Unknown capture handle for this connection")
 
@@ -296,12 +299,28 @@ class SharedRouter:
         return data
 
     async def _open(self, args, caller):
+        previous = args.get("recover_window")
+        exited_window = None
+        if previous is not None:
+            require(args.get("backend") == "gui" and args.get("window_id") is None,
+                    "INVALID_ARGUMENT", "recover_window requires GUI without window_id")
+            # A temporarily invisible window is not a license to launch another.
+            old_id = previous["window_id"]
+            if process_identity_running(self.config, previous["pid"], previous["creation_time"]) is False:
+                exited_window = old_id
+                old = self._windows.get(old_id)
+                if old is not None:
+                    async with old.lock:
+                        if not old.retired and old.router.backends["gui"].process_has_exited():
+                            await self._retire(old, "GUI_EXITED")
+            else:
+                args = dict(args, window_id=old_id)
         key, recipe, fingerprint = self._recipe(args)
         window = recipe.get("window_id")
         entry = self.entries.get(key)
         if window is None and recipe["backend"] == "gui":
             matches = [instance for instance in recoverable_windows(self.config)
-                       if instance.info.get("loaded") and instance.info.get("capture_path")
+                       if instance.bridge_id != exited_window and instance.info.get("loaded") and instance.info.get("capture_path")
                        and path_identity(instance.info["capture_path"]) == key[0]]
             if len(matches) > 1:
                 raise FusionError("GUI_SELECTION_REQUIRED", "Select a RenderDoc window_id for this capture",
@@ -360,8 +379,12 @@ class SharedRouter:
                 try:
                     if entry.router is None:
                         entry.router = self.router_factory(self.config)
+                    # A pooled auto-launch may originally have allowed switching.
+                    # An explicit reattachment must never switch the user's file.
+                    opening = (dict(entry.recipe, window_id=window, allow_capture_switch=False)
+                               if window else entry.recipe)
                     if entry.opened is None:
-                        entry.opened = await entry.router.execute("open_capture", entry.recipe)
+                        entry.opened = await entry.router.execute("open_capture", opening)
                         require(entry.opened.get("ok"), "OPEN_FAILED", "Backend did not open the capture")
                         entry.failure = None
                     else:
@@ -375,7 +398,7 @@ class SharedRouter:
                         if entry.retired:
                             return await self._open(args, caller)
                         try:
-                            entry.opened = await entry.router.execute("open_capture", entry.recipe)
+                            entry.opened = await entry.router.execute("open_capture", opening)
                             require(entry.opened.get("ok"), "OPEN_FAILED", "Backend did not open the capture")
                             entry.failure = None
                         except BaseException:
@@ -397,7 +420,12 @@ class SharedRouter:
                     if selected_window:
                         self._windows[selected_window] = entry
                 entry.last_used = self._last_work = self.clock()
-                return self._decorate(entry.opened, entry, capture_id)
+                result = self._decorate(entry.opened, entry, capture_id)
+                if entry.recipe["backend"] == "gui":
+                    identity = getattr(entry.router.backends["gui"], "window_identity", lambda: None)()
+                    if identity:
+                        result["meta"]["gui_window"] = identity
+                return result
         finally:
             entry.pending -= 1
 
@@ -485,6 +513,15 @@ class SharedRouter:
         for entry in list(self.entries.values()):
             if entry.pending:
                 continue
+            # A dead connector cannot release its own handles. Wait for any
+            # in-flight opens to finish before dropping only that owner's state.
+            registry = getattr(self, "connector_leases", None)
+            if registry is not None:
+                for owner, capture_id in list(entry.handles.items()):
+                    if not registry.registered(owner):
+                        entry.handles.pop(owner)
+                        self.handles.pop(capture_id, None)
+                        self._remember_invalid(capture_id, owner, "CAPTURE_NOT_FOUND")
             headless_idle = (entry.recipe["backend"] == "headless" and self.clock() - entry.last_used >= self.idle_timeout)
             gui = entry.router.backends["gui"] if entry.router is not None and entry.recipe["backend"] == "gui" else None
             gui_exited = bool(gui is not None and getattr(gui, "process_has_exited", lambda: False)())
@@ -493,7 +530,7 @@ class SharedRouter:
             entry.pending += 1
             try:
                 async with entry.lock:
-                    await self._retire(entry, "CAPTURE_CHANGED" if gui_exited else "CAPTURE_NOT_FOUND")
+                    await self._retire(entry, "GUI_EXITED" if gui_exited else "CAPTURE_NOT_FOUND")
             finally:
                 entry.pending -= 1
 

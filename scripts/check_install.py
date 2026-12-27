@@ -46,8 +46,10 @@ async def check(require_headless=False):
                     if not pid or pid != values[1]['service_pid']:
                         raise RuntimeError('The clients did not connect to one shared service')
                     if any(value.get('lifetime') != 'mcp_connectors'
+                           or value.get('connector_watch') != 'process'
+                           or value.get('lease_timeout_seconds') is not None
                            or value.get('connector_count', 0) < 2 for value in values):
-                        raise RuntimeError('The two connectors did not register service leases')
+                        raise RuntimeError('Expected two process-backed connector registrations')
                     rejected = await client_b.call_tool('list_draws', {'capture_id': 'nonexistent', 'limit': 1})
                     if not rejected.isError:
                         raise RuntimeError('An unknown capture handle was accepted')
@@ -69,6 +71,7 @@ async def check(require_headless=False):
     return {'ok': True, 'version': initialized[0].serverInfo.version, 'tool_count': len(names),
             'shared_service_pid': pid, 'two_clients_same_service': True,
             'creator_disconnect_preserved_service': True, 'connector_leases_verified': True,
+            'connector_process_watch_verified': True,
             'disconnect_grace_preserved_service': True,
             'unknown_handle_rejected': True,
             'headless_runtime_files_present': available, 'capture_opened_by_check': False}

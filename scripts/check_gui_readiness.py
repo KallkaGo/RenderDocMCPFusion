@@ -1,4 +1,4 @@
-"""Regression checks for GUI discovery before the first identity file is ready."""
+"""Regression checks for GUI discovery and already selected sessions."""
 import asyncio
 import importlib.util
 import json
@@ -17,6 +17,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 from renderdoc_mcp_fusion.config import Config
 from renderdoc_mcp_fusion.errors import FusionError
 from renderdoc_mcp_fusion.gui import GuiBackend
+from renderdoc_mcp_fusion.router import Router
 from vendor.gui_client import LiveBridgeClient
 
 # Load only the IPC server; the bridge package imports RenderDoc's embedded API.
@@ -40,9 +41,9 @@ def heartbeat(directory):
     (directory / "heartbeat").write_text(str(time.time()), encoding="utf-8")
 
 
-def identity(directory):
+def identity(directory, **extra):
     (directory / "info.json").write_text(
-        json.dumps({"pid": 1234, "started_at": time.time()}), encoding="utf-8")
+        json.dumps({"pid": 1234, "started_at": time.time(), **extra}), encoding="utf-8")
 
 
 class DiscoveryChecks(unittest.TestCase):
@@ -126,6 +127,78 @@ class StartupChecks(unittest.IsolatedAsyncioTestCase):
             if not connecting.done():
                 connecting.cancel()
             await asyncio.gather(connecting, return_exceptions=True)
+
+    async def test_bound_file_session_survives_missing_heartbeat_until_real_failure(self):
+        window = "slow-history"
+        instance = self.backend.private_ipc_dir / "instances" / window
+        heartbeat(instance)
+        identity(instance, inline_capture_check=True)
+        self.process.exited.return_value = False
+        cap = self.backend.config.ipc_dir / "test.rdc"
+        cap.write_bytes(b"fixture")
+        router = Router(self.backend.config, gui=self.backend)
+        sent = []
+
+        def verify(pid, **kwargs):
+            # Discovery succeeded, but the timestamp is stale before the first call.
+            (instance / "heartbeat").write_text(str(time.time() - 5), encoding="utf-8")
+            return self.process
+
+        def respond(path, payload):
+            sent.append(payload["method"])
+            response = instance / "responses" / path.name
+            response.parent.mkdir(exist_ok=True)
+            result = {"ok": True, "data": {"loaded": True, "path": str(cap)}}
+            response.write_text(json.dumps({"id": payload["id"], "result": result}))
+
+        self.backend._process_helpers.ProcessRef.open.side_effect = verify
+        client = self.backend.client
+        with patch.object(client, "_write_json_atomic", side_effect=respond):
+            await router.open_capture(str(cap), backend="gui", window_id=window)
+            self.assertFalse(client.available(window))
+            self.assertTrue(self.backend.supports_inline_capture_check)
+            (instance / "heartbeat").unlink()
+            with patch.object(client, "list_instances", side_effect=AssertionError("rediscovery")):
+                selected = await router.require_session(verify_gui_capture=False)
+                await selected.call("probe_pixels", {})
+                await router.require_session()
+                self.assertEqual(sent, ["get_capture_status", "probe_pixels", "get_capture_status"])
+                self.process.exited.return_value = True
+                with self.assertRaises(FusionError) as caught:
+                    await router.require_session()
+                self.assertEqual(caught.exception.code, "SESSION_LOST")
+                self.assertIsNone(router.session)
+                self.assertEqual(len(sent), 3)
+
+    async def test_unresponsive_file_bridge_reports_request_timeout(self):
+        instance = self.backend.private_ipc_dir / "instances" / "stalled"
+        heartbeat(instance)
+        identity(instance)
+        self.process.exited.return_value = False
+        await self.backend.connect(instance.name)
+        self.backend.client.timeout = 0.05
+        with self.assertRaises(FusionError) as caught:
+            await self.backend.call("get_capture_status", {})
+        self.assertEqual(caught.exception.code, "GUI_TRANSPORT")
+        self.assertIn("Timed out", caught.exception.details)
+        self.assertFalse(self.backend.alive)
+
+    async def test_lost_tcp_reply_does_not_rediscover_or_repeat_bound_operation(self):
+        instance = self.backend.private_ipc_dir / "instances" / "lost-reply"
+        heartbeat(instance)
+        identity(instance, transport=dict(host="127.0.0.1", port=1, token="fixture", protocol=2))
+        self.process.exited.return_value = False
+        await self.backend.connect(instance.name)
+        sock = Mock()
+        sock.recv.return_value = b""
+        with patch("socket.create_connection", return_value=sock), \
+                patch.object(self.backend.client, "list_instances", side_effect=AssertionError("rediscovery")):
+            with self.assertRaises(FusionError) as caught:
+                await self.backend.call("export_buffer", {})
+        self.assertEqual(caught.exception.code, "GUI_TRANSPORT")
+        self.assertIn("bridge disconnected", caught.exception.details)
+        sock.sendall.assert_called_once()
+        self.assertFalse(self.backend.alive)
 
     async def test_missing_identity_times_out_without_selecting_process(self):
         self.backend.config.gui_start_timeout = 0.1

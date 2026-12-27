@@ -126,7 +126,12 @@ class ProcessRef:
             buffer = ctypes.create_unicode_buffer(32768)
             size = wintypes.DWORD(len(buffer))
             if not api.kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
-                raise ctypes.WinError(ctypes.get_last_error())
+                # An exited process can still have open handles but no readable
+                # image name. Only the signalled kernel handle proves its exit.
+                error = ctypes.get_last_error()
+                if api.kernel.WaitForSingleObject(handle, 0) == _WAIT_OBJECT_0:
+                    raise ProcessLookupError('Process exited before image lookup')
+                raise ctypes.WinError(error)
             executable = buffer.value
             if expected_executable is not None and _normalized_path(executable) != _normalized_path(expected_executable):
                 raise ValueError('Process executable mismatch for PID {}'.format(numeric_pid))

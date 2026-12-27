@@ -76,6 +76,38 @@ class _MCPRequests:
             current_client.reset(context)
 
 
+def _legacy_connector_pid(peer, port):
+    """Old, still running relays have no PID in their first registration."""
+    import ctypes
+    import struct
+    if os.name != "nt" or not peer or peer[0] != HOST:
+        raise ValueError("Reconnect using the installed stdio connector")
+    # Only match the client side of this authenticated, live loopback request.
+    loopback = int.from_bytes(socket.inet_aton(HOST), "little")
+    endpoints = (loopback, socket.htons(peer[1]), loopback, socket.htons(port))
+    get_table = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    get_table.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong),
+                          ctypes.c_int, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    get_table.restype = ctypes.c_ulong
+    size = ctypes.c_ulong()
+    buffer = None
+    for _ in range(3):
+        code = get_table(buffer, ctypes.byref(size), False, socket.AF_INET,
+                         4, 0)  # TCP_TABLE_OWNER_PID_CONNECTIONS
+        if code == 122:  # ERROR_INSUFFICIENT_BUFFER; the table can grow between calls.
+            buffer = ctypes.create_string_buffer(size.value)
+            continue
+        if code:
+            raise ctypes.WinError(code)
+        row = struct.Struct("<6I")  # MIB_TCPROW_OWNER_PID
+        for i in range(struct.unpack_from("<I", buffer)[0]):
+            fields = row.unpack_from(buffer, 4 + i * row.size)
+            if fields[0] == 5 and fields[1:5] == endpoints:  # ESTABLISHED
+                return fields[5]
+        break
+    raise OSError("Could not identify the legacy connector process")
+
+
 def create_http_app(server, router, *, port, token, instance_id,
                     reap_interval=1.0, shutdown_callback=None, connector_registry=None):
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
@@ -152,17 +184,25 @@ def create_http_app(server, router, *, port, token, instance_id,
                     return Response("Connector registration is too large", status_code=413)
             try:
                 value = json.loads(body)
-                if not isinstance(value, dict) or set(value) != {"client_id", "action"}:
-                    raise ValueError("Expected a connector identity and action")
-                if value["action"] not in ("heartbeat", "release"):
-                    raise ValueError("Unknown connector action")
+                if not isinstance(value, dict):
+                    raise ValueError("Expected a connector registration")
+                action = value.get("action")
+                keys = {"client_id", "action"}
+                if action == "register":
+                    keys.update(("pid", "process_token"))
+                if set(value) != keys or action not in ("register", "release", "heartbeat"):
+                    raise ValueError("Invalid connector registration")
                 # No await between the shutdown check, registration and response.
                 if stopping or getattr(router, "should_exit", False):
                     return Response("Shared Hub is shutting down", status_code=409)
-                if value["action"] == "release":
-                    connector_registry.unregister(value["client_id"])
-                else:
-                    connector_registry.register(value["client_id"])
+                client_id = value["client_id"]
+                if action == "release":
+                    connector_registry.unregister(client_id)
+                elif action == "register":
+                    connector_registry.register(client_id, value["pid"], value["process_token"])
+                elif not connector_registry.registered(client_id):
+                    # A pre-upgrade relay: bind its process once, never renew by time.
+                    connector_registry.register_legacy(client_id, _legacy_connector_pid(request.client, port))
             except (ValueError, TypeError, UnicodeError):
                 return Response("Invalid connector registration", status_code=400)
             except (RuntimeError, OSError):

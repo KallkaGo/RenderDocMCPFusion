@@ -36,6 +36,10 @@ class LiveBridgeInstance:
     heartbeat_age: float
     info: dict[str, Any]
 
+    @property
+    def supports_inline_capture_check(self) -> bool:
+        return bool(self.info.get("inline_capture_check") or (self.info.get("transport") or {}).get("protocol", 0) >= 2)
+
 
 class LiveBridgeClient:
     def __init__(self, timeout: float = 20.0, bridge_id: str | None = None) -> None:
@@ -149,14 +153,22 @@ class LiveBridgeClient:
         window_id: str | None = None,
         process_exited=None,
         expected_capture_path=None,
+        *,
+        bound_instance: LiveBridgeInstance | None = None,
     ) -> Any:
         requested = window_id or bridge_id or self.bridge_id
-        with self._instance_lock:
-            instance = self._instance_cache.get(requested) if requested else None
+        instance = bound_instance
+        if instance is None:
+            with self._instance_lock:
+                instance = self._instance_cache.get(requested) if requested else None
+        elif (window_id or bridge_id) not in (None, instance.bridge_id):
+            raise LiveBridgeError("The bound GUI window does not match the requested ID")
         if instance is not None and process_exited is not None:
             try:
                 if process_exited():
-                    with self._instance_lock: self._instance_cache.pop(requested, None)
+                    if bound_instance is None:
+                        with self._instance_lock:
+                            self._instance_cache.pop(requested, None)
                     raise LiveBridgeError("The selected qrenderdoc process exited")
             except OSError:
                 pass
@@ -186,6 +198,10 @@ class LiveBridgeClient:
                 return self._call_tcp(instance, payload, host, port, token, process_exited)
             except _TcpTransportError:
                 self._drop_tcp(instance)
+                # A bound request may already have run. Do not rediscover a
+                # window or send the operation twice after losing its reply.
+                if bound_instance is not None:
+                    raise
                 with self._instance_lock:
                     self._instance_cache.pop(requested or instance.bridge_id, None)
                 instance = self._select_instance(requested)
@@ -281,8 +297,7 @@ class LiveBridgeClient:
             if instance is None:
                 instance = self._select_instance(requested)
                 with self._instance_lock: self._instance_cache[requested or instance.bridge_id] = instance
-            info = instance.info
-            return bool(info.get("inline_capture_check") or (info.get("transport") or {}).get("protocol", 0) >= 2)
+            return instance.supports_inline_capture_check
         except LiveBridgeError: return False
 
     def is_connected(self, bridge_id=None, window_id=None):

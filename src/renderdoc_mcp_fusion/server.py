@@ -56,6 +56,13 @@ for _index, (_name, _description, _spec) in enumerate(SPECS):
             "loads its bridge without installing or enabling an extension. Existing pooled RDCs and "
             "matching live windows from earlier Hubs are reused. Explicit window_id selects an existing bridge. GUI failures never switch "
             "backend. Pass capture_id to all subsequent analysis calls.")
+        _spec["properties"]["recover_window"] = dict(schema({
+            "window_id": field("string", minLength=1),
+            "pid": field("integer", minimum=1, maximum=0xFFFFFFFF),
+            "creation_time": field("string", pattern="^[1-9][0-9]{0,19}$"),
+        }, ["window_id", "pid", "creation_time"]), description=(
+            "GUI only: pass the last open_capture meta.gui_window instead of window_id. "
+            "Reattach without switching files. Only a confirmed process exit allows another window."))
         _spec["properties"]["headless_mode"]["default"] = "persistent"
         _spec["properties"]["headless_mode"]["description"] = (
             "persistent retains replay until 300 idle seconds, explicit release, or shared service shutdown. "
@@ -96,9 +103,9 @@ def create_server(config=None, *, router=None, manage_lifespan=True):
         instructions="One shared local service routes explicit capture_id handles. Each connection "
         "must open its own handle. No implicit current capture exists. GUI opens automatically; "
         "no manual extension enablement is needed. Queries require explicit event IDs. "
-        "Headless replay expires after 300 idle seconds. Connectors renew service leases every 5 seconds; "
-        "missing heartbeats expire after 30 seconds. The shared service stops 60 seconds after its last "
-        "connector leaves or expires. Reconnecting during that grace period keeps the service alive. "
+        "Headless replay expires after 300 idle seconds. The Hub monitors connector processes. "
+        "It begins shutdown 60 seconds after the last connector disconnects or exits. "
+        "Reconnecting during that grace period keeps the service alive. "
         "Reopen explicitly after a capture handle expires or the service restarts.")
 
     @server.list_tools()
