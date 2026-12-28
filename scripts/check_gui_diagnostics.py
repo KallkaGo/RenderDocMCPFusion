@@ -88,6 +88,45 @@ class Evidence(unittest.TestCase):
             self.assertEqual(summarize([row, row])[0]["common_failures"], [flag])
         self.assertEqual(summarize(rows[:1])[0]["stencil_change"], "changed")
 
+    def test_seek_reuse_is_limited_to_the_same_unmodified_event(self):
+        rd = Obj(ActionFlags=Obj(Drawcall=1), ShaderStage=Obj(Vertex=1))
+        with patch.dict(sys.modules, renderdoc=rd):
+            from domains.draw_diagnostics import DrawDiagnosticsMixin
+            from domains.pixel_probe import PixelProbeMixin
+
+            class Probe(DrawDiagnosticsMixin, PixelProbeMixin):
+                pass
+
+            probe = Probe()
+            seeks = []
+            probe._replay_epoch = None
+            from domains.pixel_history_index import PixelHistoryIndex
+            probe._capture_cache = {"pixel_history": PixelHistoryIndex()}
+            pipe = Obj(GetShader=lambda stage: 1)
+            ctrl = Obj(GetPipelineState=lambda: pipe, PickPixel=lambda *_: {}, PixelHistory=lambda *_: [])
+            probe._set_frame_event = lambda c, e, force: seeks.append((e, force))
+            probe._analysis_check_fatal = lambda c: None
+            probe._get_action_index = lambda: {"valid_eids": {11, 12}, "by_eid": {11: Obj(flags=1)}}
+            probe._analysis_action = lambda action: {}
+            probe._p3_execute = lambda params, collect, name: collect(ctrl)
+            probe._query_eid = lambda c, p: p["eid"]
+            probe._query_resource = lambda *_: Obj(resourceId=1, width=16, height=16, msSamp=1,
+                                                  format=Obj(Name=lambda: "R32_UINT"))
+            probe._query_subresource = lambda *_: Obj(mip=1, slice=3, sample=0)
+            probe._query_cast = lambda *_: "Typeless"
+            params = dict(eid=11, points=[dict(x=0, y=0)])
+            with (patch("domains.draw_diagnostics._targets", return_value=[COLOR]),
+                  patch("domains.draw_diagnostics._state", return_value={}),
+                  patch("domains.draw_diagnostics._overlays"), TemporaryDirectory() as tmp):
+                self.assertTrue(probe.diagnose_draw(params)["complete"])
+                self.assertEqual(seeks, [(11, True)])
+                seeks.clear()
+                probe.diagnose_draw(dict(params, observation_event_id=12))
+                self.assertEqual(seeks, [(11, True), (12, True)])
+                seeks.clear()
+                probe.diagnose_draw(dict(params, overlays=["depth"], overlay_dir=tmp))
+                self.assertEqual(seeks, [(11, True), (11, True)])
+
     def test_full_history(self):
         rows = [fragment(1, 1)] * 110 + [fragment(1, 2), fragment(2, 2, 13), fragment(2, 3, 15)]
         p, details = summarize(rows, end=17)

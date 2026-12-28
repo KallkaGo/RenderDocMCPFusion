@@ -5,7 +5,10 @@ import time
 from .observe import CaptureStatusService, ObserveService
 from .domains.camera import ReplayCameraService
 from .domains.analysis import replay_failure
-from .domains.pixel_probe import FEATURES
+from .domains.pixel_probe import FEATURES as ANALYSIS_FEATURES
+
+
+FEATURES = ANALYSIS_FEATURES + ["export_textures_v1"]
 
 
 class RequestHandler:
@@ -50,6 +53,7 @@ class RequestHandler:
             "debug_resource_ctx": observe_service.debug_resource_ctx,
             "debug_resource_info": observe_service.debug_resource_info,
             "debug_save_texture": observe_service.debug_save_texture,
+            "export_textures": observe_service.export_textures,
             "export_buffer": observe_service.export_buffer,
             "export_texture_raw": observe_service.export_texture_raw,
             "save_event_output_texture": observe_service.save_event_output_texture,

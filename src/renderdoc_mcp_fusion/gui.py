@@ -352,7 +352,7 @@ class GuiBackend:
                 pass
             raise
         except self._error_type as exc:
-            if name in {"search_shaders", "probe_pixels", "diagnose_draw", "get_descriptor_access"} and str(exc).startswith("method_not_found:"):
+            if name in {"search_shaders", "probe_pixels", "diagnose_draw", "get_descriptor_access", "export_textures"} and str(exc).startswith("method_not_found:"):
                 raise FusionError("UNSUPPORTED_OPERATION",
                     "This GUI window has an older bridge. Open a new window with the updated Fusion bridge.") from exc
             self.epoch += 1

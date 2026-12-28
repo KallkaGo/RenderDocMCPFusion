@@ -356,7 +356,9 @@ class DrawDiagnosticsMixin:
                 _overlays(self, controller, params, data, modes)
             if points:
                 query = dict(eid=end, rid=target["rid"], type_cast=cast, points=points, **sub)
-                pixels = self._p3_pixels(controller, query, full_history=True)
+                # Only the read-only state inspection above can share this callback's seek.
+                pixels = self._p3_pixels(controller, query, full_history=True,
+                                         positioned=end == eid and not modes and not data["missing"])
                 for key in ("errors", "missing"):
                     data[key].extend(pixels.get(key, []))
                 if "pending_indices" in pixels:

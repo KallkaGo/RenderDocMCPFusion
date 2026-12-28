@@ -1,6 +1,6 @@
 # RenderDoc MCP Fusion
 
-让 AI 分析本机已有的 RenderDoc 抓帧（`.rdc`）。Fusion 0.1.0 提供 [50 个 MCP 工具](#工具与输出)，可以排查绘制和像素问题、查看着色器与资源绑定、测量 GPU 耗时，或导出网格、纹理和 Unity 导入包。
+让 AI 分析本机已有的 RenderDoc 抓帧（`.rdc`）。Fusion 0.1.0 提供 [51 个 MCP 工具](#工具与输出)，可以排查绘制和像素问题、查看着色器与资源绑定、测量 GPU 耗时，或导出网格、纹理和 Unity 导入包。
 
 ## 快速开始
 
@@ -76,6 +76,28 @@ python -m renderdoc_mcp_fusion --print-config
 | 查看调试消息 | `get_debug_messages` 读取抓帧中的调试和验证消息 | 通用 |
 | 展开已保存的结果 | `read_result` 读取当前抓帧句柄下已保留的查询明细，无需重新回放 | GUI |
 
+#### 一次比较多个像素
+
+`probe_pixels` 一次读取同一纹理的 1–8 个点，坐标原点是所选 Mip 级别的左上角。多重采样纹理还需指定 `sample`。只看颜色时传 `"include": ["pick"]`，跳过历史查询。要查看每次写入的原始记录，用 `"view": "full"`：
+
+```json
+{
+  "capture_id": "当前连接的 GUI 句柄",
+  "event_id": 11,
+  "resource_id": "ResourceId::130",
+  "points": [{"x": 250, "y": 250}, {"x": 100, "y": 100}],
+  "view": "full",
+  "limit": 100
+}
+```
+
+- **读取结果**：在 `data.data.samples` 中逐点检查 `pixel_history.next_offset`。若响应中有 `data.artifact`，从该 JSON 文件读取完整结果。检查 `errors`、`missing`、`pending_indices` 和各点的 `conflicts`，不要把查询失败或未查完当成没有变化。
+- **继续翻页**：只保留未读完的点，把各自的 `next_offset` 填入点内的 `offset`，并在顶层传 `"include": ["history"]` 和 `expected_epoch`（上次返回的 `data.data.replay_epoch`）。每点最多请求 1000 条，每次合计最多 2000 条。遇到 `STALE_EVIDENCE` 时从第一页重查。
+
+同一轮 GUI 回放中，`probe_pixels` 和 `pixel_history` 按事件、资源、子资源、类型解释和坐标复用像素历史。历史按 100 条分块，命中缓存时只解码所需的块；核对取色结果时还会读取最后一块。`probe_pixels` 返回的 `data.data.stats` 中，`history_hits` 是缓存命中次数，`history_calls` 是原生查询次数。
+
+每个 GUI 回放最多缓存 256 个点，按压缩前大小计算，合计上限 16 MiB，单点上限 2 MiB。超出单点上限仍会返回当前页，但续页可能需要重新查询。RenderDoc 的 `PixelHistory` 一次返回一个点的完整历史，因此缓存上限不是进程内存上限。
+
 ### GPU 性能与导出
 
 | 任务 | 用哪个工具 | 模式 |
@@ -83,11 +105,33 @@ python -m renderdoc_mcp_fusion --print-config
 | 找出耗时较长的事件 | `get_action_timings` 读取各事件的 GPU 耗时 | GUI |
 | 测量 GPU 指标 | `enumerate_counters` 列出设备支持的计数器，`fetch_counters` 读取数值和单位 | GUI |
 | 导出单项资源 | `export_texture` 保存纹理，`export_buffer` 保存缓冲区，`export_mesh` 保存变换后的网格 | 通用 |
+| 批量导出纹理 | `export_textures` 一次定位到指定事件，按顺序保存 1–8 项 | GUI |
 | 导出渲染目标 | `export_render_target` 将指定颜色目标保存为 PNG | headless |
 | 导出一次绘制 | `export_drawcall` 打包着色器、纹理、管线状态和可用网格 | GUI |
 | 导入 Unity | `export_to_unity` 生成包含 OBJ、纹理和编辑器导入脚本的资源包 | GUI |
 
-读取 D3D12 性能计数器需要启用 Windows 开发者模式。导出文件默认写入 `%LOCALAPPDATA%\RenderDocMCPFusion\artifacts`，可用 `RENDERDOC_FUSION_OUTPUT_DIR` 更改。程序不会覆盖已有文件。
+读取 D3D12 性能计数器需要启用 Windows 开发者模式。未指定路径时，导出文件默认写入 `%LOCALAPPDATA%\RenderDocMCPFusion\artifacts`，可用 `RENDERDOC_FUSION_OUTPUT_DIR` 更改。程序不会覆盖已有文件。
+
+#### 批量导出同一事件的纹理
+
+如果 `open_capture` 返回的 `data.features` 包含 `export_textures_v1`，可调用 `export_textures` 导出多张纹理，也可以像下面这样把同一张纹理存成两种格式。每项都要指定尚不存在的绝对文件路径，路径不能重复，扩展名须与格式一致。
+
+```json
+{
+  "capture_id": "当前连接的 GUI 句柄",
+  "event_id": 11,
+  "items": [
+    {"resource_id": "ResourceId::97", "format": "PNG", "output_path": "C:/Exports/97.png"},
+    {"resource_id": "ResourceId::97", "format": "DDS", "output_path": "C:/Exports/97.dds"}
+  ]
+}
+```
+
+每批只定位一次事件，再依次调用 RenderDoc 的 `SaveTexture`。与单张导出一样，DDS 保留全部 Mip 级别和数组切片，PNG 和 HDR 只取第 0 级、第 0 层。响应不含图像数据，`data.data.items` 按输入顺序返回 `rid`、`format` 和 `path`，定位次数见 `data.meta.replay_seeks`。
+
+Fusion 先暂存并核对全部文件，再逐个移到目标路径。任一项失败，整批调用报错。如果其他进程在此期间抢占了目标路径，已移到目标目录的文件可能仍在，重试前请检查输出目录。
+
+请单独调用 `export_textures`，不能嵌入 `batch_query` 或 `call_backend_tool`。headless 和缺少该特性的旧 GUI 窗口会返回 `UNSUPPORTED_OPERATION`，可改用 `export_texture` 逐张导出。
 
 ## 更新
 
