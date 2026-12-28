@@ -71,10 +71,10 @@ def validate_export(name, args):
             rid, fmt, dest = item["resource_id"], item["format"], item["output_path"]
             require(isinstance(rid, str) and re.fullmatch(r"(?:ResourceId::)?[1-9][0-9]*", rid),
                     "INVALID_ARGUMENT", f"Invalid texture ID at items[{index}]")
-            require(fmt in ("PNG", "HDR", "DDS") and isinstance(dest, str) and "\0" not in dest
+            require(fmt in ("PNG", "HDR", "DDS", "TGA") and isinstance(dest, str) and "\0" not in dest
                     and Path(dest).is_absolute() and os.path.splitext(dest)[1].lower() == "." + fmt.lower()
                     and (os.name != "nt" or ":" not in os.path.splitdrive(dest)[1]),
-                    "INVALID_ARGUMENT", f"items[{index}] requires an absolute file path matching PNG, HDR or DDS")
+                    "INVALID_ARGUMENT", f"items[{index}] requires an absolute file path matching PNG, HDR, DDS or TGA")
     elif name == "export_render_target":
         target = args.get("target", 0)
         require(type(target) is int and 0 <= target <= 7, "INVALID_ARGUMENT", "Expected target in 0..7")
@@ -258,6 +258,12 @@ class Router:
         stat = path.stat()
         self.session = CaptureSession(uuid.uuid4().hex, backend, selected.epoch, str(path), stat.st_size, stat.st_mtime_ns)
         self.features = set(body.get("features", [])) if backend == "gui" else set()
+        # An older Hub forwards unknown bridge features unchanged. Advertise the
+        # public format only when both this router and the live bridge support it.
+        if "save_tga_v1" in self.features:
+            self.features.remove("save_tga_v1")
+            if "export_textures_v1" in self.features:
+                self.features.add("export_textures_tga_v1")
         self.replay_epoch = body.get("replay_epoch") if backend == "gui" else None
         opened = {"session": vars(self.session), "capabilities": self.capabilities(backend), "result": result}
         if self.features:
@@ -637,6 +643,9 @@ class Router:
         if name == "export_textures":
             require(backend == "gui" and "export_textures_v1" in self.features, "UNSUPPORTED_OPERATION",
                     "export_textures requires a GUI window with the export_textures_v1 bridge feature")
+            if any(item["format"] == "TGA" for item in args["items"]):
+                require("export_textures_tga_v1" in self.features, "UNSUPPORTED_OPERATION",
+                        "TGA requires a GUI window with export_textures_tga_v1")
             return await self._export_textures(selected, eid, args["items"])
         if name == "export_texture":
             fmt = args.get("format", "PNG")

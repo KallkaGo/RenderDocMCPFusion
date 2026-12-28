@@ -129,6 +129,8 @@ python -m renderdoc_mcp_fusion --print-config
 
 每批只定位一次事件，再依次调用 RenderDoc 的 `SaveTexture`。与单张导出一样，DDS 保留全部 Mip 级别和数组切片，PNG 和 HDR 只取第 0 级、第 0 层。响应不含图像数据，`data.data.items` 按输入顺序返回 `rid`、`format` 和 `path`，定位次数见 `data.meta.replay_seeks`。
 
+需要快速生成临时预览时，如果 `open_capture.data.features` 还有 `export_textures_tga_v1`，可把上例第一项换成 `"format": "TGA"` 和对应的 `.tga` 路径。TGA 与 PNG 使用相同的第 0 级、第 0 层和 Alpha 保留设置，临时文件通常更大。TGA 只走 GUI 的 `export_textures`，单张也可传一项；没有该特性时直接选 PNG。
+
 Fusion 先暂存并核对全部文件，再逐个移到目标路径。任一项失败，整批调用报错。如果其他进程在此期间抢占了目标路径，已移到目标目录的文件可能仍在，重试前请检查输出目录。
 
 请单独调用 `export_textures`，不能嵌入 `batch_query` 或 `call_backend_tool`。headless 和缺少该特性的旧 GUI 窗口会返回 `UNSUPPORTED_OPERATION`，可改用 `export_texture` 逐张导出。

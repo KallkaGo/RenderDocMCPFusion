@@ -23,7 +23,7 @@ FILE_DEST = {**DEST, "compute_hash": COMPUTE_HASH}
 RESOURCE = {"event_id": EXPORT_EID, "resource_id": field("string", pattern=r"^(ResourceId::)?[0-9]+$", description="Exact resource ID from this session, supplied as a string.")}
 TEXTURE_FORMAT = field("string", enum=["PNG", "HDR", "DDS"])
 TEXTURE_ITEM = schema({
-    "resource_id": RESOURCE["resource_id"], "format": TEXTURE_FORMAT,
+    "resource_id": RESOURCE["resource_id"], "format": field("string", enum=["PNG", "HDR", "DDS", "TGA"]),
     "output_path": field("string", minLength=1, description="Fresh absolute file path with matching extension."),
 }, ["resource_id", "format", "output_path"])
 SPECS = [
@@ -44,7 +44,7 @@ SPECS = [
     ("get_cbuffer_data", "Read actual constant-buffer values, binding ID and offset through GUI. Bundled headless v0.3.0 reports unsupported.", schema({**EVENT, "stage": STAGE, "slot": field("integer", minimum=0)}, ["event_id"])),
     ("export_buffer", "Export exact raw buffer bytes at an explicit event to a fresh file (supported on GUI and in-process Headless).", schema({**RESOURCE, **FILE_DEST, "offset": field("integer", minimum=0, maximum=2**64 - 1), "length": field("integer", minimum=0, maximum=2**64 - 1, description="0 means remaining bytes")}, ["event_id", "resource_id"])),
     ("export_texture", "Export a fresh image at an explicit event on GUI or in-process Headless. DDS defaults to all mips and array slices. PNG/HDR use mip and slice 0.", schema({**RESOURCE, **DEST, "compute_hash": field("boolean", default=False, description="Headless only: return SHA-256 instead of null. GUI image export is unchanged."), "format": TEXTURE_FORMAT}, ["event_id", "resource_id"])),
-    ("export_textures", "GUI export_textures_v1: save 1–8 textures in order at one event. Same settings as export_texture. Each destination must be a distinct new file.",
+    ("export_textures", "GUI export_textures_v1: save 1–8 textures at one event to distinct new files. TGA (mip 0, slice 0, alpha preserved) requires export_textures_tga_v1. Other formats use export_texture settings.",
      schema({"event_id": EXPORT_EID, "items": field("array", items=TEXTURE_ITEM, minItems=1, maxItems=8)}, ["event_id", "items"])),
     ("export_mesh", "Export post-transform GPU mesh data. GUI writes raw buffers/metadata to a fresh directory; headless writes OBJ positions/triangles. This does not recover the original rigged model.", schema({**EVENT, **DEST, "compute_hash": field("boolean", default=False, description="GUI only: include each Post-VS buffer's SHA-256 in manifest.json instead of null.")}, ["event_id"])),
     ("export_render_target", "Headless: export RT PNG in-process using the active replay session (only legacy binaries reopen via CLI).", schema({"event_id": EXPORT_EID, **FILE_DEST, "target": field("integer", minimum=0, maximum=7, default=0)}, ["event_id"])),

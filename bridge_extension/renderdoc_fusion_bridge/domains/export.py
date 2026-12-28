@@ -10,6 +10,11 @@ import renderdoc as rd
 from .analysis import _ReplayFatalError
 
 
+BATCH_TEXTURE_FORMATS = ("PNG", "DDS", "HDR")
+if hasattr(getattr(rd, "FileType", None), "TGA"):
+    BATCH_TEXTURE_FORMATS += ("TGA",)
+
+
 def export_hash_requested(params):
     value = params.get("compute_hash", False)
     if type(value) is not bool:
@@ -282,7 +287,7 @@ class ExportServiceMixin:
                 return self._query_error("invalid_params", "Invalid fields at items[{}]".format(index))
             rid, fmt, dest = item["rid"], item["format"], item["dest"]
             if (not isinstance(rid, str) or not re.fullmatch(r"(?:ResourceId::)?[1-9][0-9]*", rid)
-                    or fmt not in ("PNG", "DDS", "HDR") or not isinstance(dest, str) or "\0" in dest
+                    or fmt not in BATCH_TEXTURE_FORMATS or not isinstance(dest, str) or "\0" in dest
                     or not os.path.isabs(dest) or os.path.splitext(dest)[1].lower() != "." + fmt.lower()
                     or (os.name == "nt" and ":" in os.path.splitdrive(dest)[1])):
                 return self._query_error("invalid_params", "Invalid texture at items[{}]".format(index))
@@ -645,7 +650,7 @@ class ExportServiceMixin:
         save = rd.TextureSave()
         save.typeCast = getattr(rd.CompType, cast_name)
         save.resourceId = resolved
-        save.destType = getattr(rd.FileType, dest) if dest in ("DDS", "HDR") else rd.FileType.PNG
+        save.destType = getattr(rd.FileType, dest) if dest in BATCH_TEXTURE_FORMATS else rd.FileType.PNG
         save.alpha = rd.AlphaMapping.Preserve
         save.mip = save.slice.sliceIndex = -1 if dest == "DDS" else 0
         return save

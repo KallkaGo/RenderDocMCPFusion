@@ -5,10 +5,13 @@ import time
 from .observe import CaptureStatusService, ObserveService
 from .domains.camera import ReplayCameraService
 from .domains.analysis import replay_failure
+from .domains.export import BATCH_TEXTURE_FORMATS
 from .domains.pixel_probe import FEATURES as ANALYSIS_FEATURES
 
 
 FEATURES = ANALYSIS_FEATURES + ["export_textures_v1"]
+if "TGA" in BATCH_TEXTURE_FORMATS:
+    FEATURES.append("save_tga_v1")
 
 
 class RequestHandler:

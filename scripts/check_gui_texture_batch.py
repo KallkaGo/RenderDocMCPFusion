@@ -24,7 +24,7 @@ class TextureBatch(unittest.IsolatedAsyncioTestCase):
         self.out = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.capture = self.out / "test.rdc"
         self.capture.touch()
-        rd = Obj(TextureSave=lambda: Obj(slice=Obj()), FileType=Obj(PNG="PNG", DDS="DDS", HDR="HDR"),
+        rd = Obj(TextureSave=lambda: Obj(slice=Obj()), FileType=Obj(PNG="PNG", DDS="DDS", HDR="HDR", TGA="TGA"),
                  AlphaMapping=Obj(Preserve="Preserve"), CompType=Obj(Typeless="Typeless"),
                  ResultCode=Obj(Succeeded=0))
         self.enterContext(patch.dict(sys.modules, renderdoc=rd))
@@ -58,6 +58,7 @@ class TextureBatch(unittest.IsolatedAsyncioTestCase):
         opened = await self.hub.execute("open_capture", dict(capture_path=str(self.capture), backend="gui",
                                                              window_id="offline"))
         self.assertIn("export_textures_v1", opened["data"]["features"])
+        self.assertIn("export_textures_tga_v1", opened["data"]["features"])
         self.handle = opened["capture_id"]
         self.items = [dict(resource_id=rid, format=fmt, output_path=str(self.out / (name + "." + fmt.lower())))
                       for rid, fmt, name in [("ResourceId::97", "PNG", "颜色"), ("98", "DDS", "b"),
@@ -113,6 +114,24 @@ class TextureBatch(unittest.IsolatedAsyncioTestCase):
             **dict(item, output_path=str(self.out / "single.png"))))
         self.assertEqual(self.saves[0], self.saves[-1])
         self.assertEqual(set(single["data"]["data"]), set(rows[0]))
+
+    async def test_tga_is_a_negotiated_gui_batch_format(self):
+        preview = dict(self.items[0], format="TGA", output_path=str(self.out / "preview.tga"))
+        native = dict(self.items[1], resource_id=preview["resource_id"])
+        items = [native, preview]
+        schemas = {name: Draft202012Validator(spec) for name, _, spec in SPECS}
+        schemas["export_textures"].validate(dict(event_id=11, items=items, capture_id=self.handle))
+        self.assertFalse(schemas["export_texture"].is_valid(dict(preview, event_id=11, capture_id=self.handle)))
+        await self.reject("INVALID_ARGUMENT", items=[dict(self.items[0], format="TGA")])
+        self.router.features.remove("export_textures_tga_v1")
+        await self.reject("UNSUPPORTED_OPERATION", items=items)
+        self.assertEqual(self.invokes, 0)
+        self.router.features.add("export_textures_tga_v1")
+        result = (await self.export(items=items))["data"]
+        self.assertEqual(self.seeks, [(11, True)])
+        self.assertEqual(self.saves, [("ResourceId::97", "DDS", -1, -1, "Preserve", "Typeless"),
+                                      ("ResourceId::97", "TGA", 0, 0, "Preserve", "Typeless")])
+        self.assertEqual([r["format"] for r in result["data"]["items"]], ["DDS", "TGA"])
 
     async def test_invalid_inputs_never_write(self):
         spec = next(spec for name, _, spec in SPECS if name == "export_textures")
