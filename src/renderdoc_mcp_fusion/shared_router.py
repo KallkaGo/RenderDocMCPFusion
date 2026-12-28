@@ -19,7 +19,7 @@ from .result_views import MODULES, Snapshots, project, validate_view
 CAPTURE_TOOLS = {
     "get_backend_status", "get_capture_status", "list_backend_tools", "list_draws",
     "get_pipeline_state", "get_shader_info", "get_bindings", "get_cbuffer_data",
-    "export_buffer", "export_texture", "export_mesh", "export_render_target",
+    "export_buffer", "export_texture", "export_textures", "export_mesh", "export_render_target",
     "call_backend_tool", "release_capture",
     "batch_query", "read_result",
 }

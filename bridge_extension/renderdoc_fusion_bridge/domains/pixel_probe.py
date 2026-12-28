@@ -3,6 +3,7 @@ from math import isclose
 import time
 
 from .analysis import _ReplayFatalError
+from .pixel_history_index import HistoryWindow
 from .query_api import _integer, _json, _page
 from .result_views import component, project, validate_view
 
@@ -12,7 +13,7 @@ FEATURES = ["probe_pixels_v1", "draw_diagnostics_v1", "descriptor_access_v1", "v
 
 def observation_conflicts(sample, rows, fmt, cast):
     layout, _, kind = fmt.partition("_")
-    if (not rows or cast != "Typeless" or not layout.startswith(("R", "B"))
+    if (not rows or "pick_pixel" not in sample or cast != "Typeless" or not layout.startswith(("R", "B"))
             or kind not in {"UNORM", "SNORM", "FLOAT", "UINT", "SINT"}):
         return []
     picked = {"col": sample.get("pick_pixel", {}).get("value")}
@@ -101,11 +102,11 @@ class PixelProbeMixin:
     def probe_pixels(self, params):
         return self._p3_execute(params, lambda controller: self._p3_pixels(controller, params), "probe_pixels")
 
-    def _pixel_rows(self, controller, texture, sub, cast, eid, x, y, stats, prepare=None):
+    def _pixel_rows(self, controller, texture, sub, cast, eid, x, y, stats, prepare=None, window=None):
         key = (eid, str(texture.resourceId), sub.mip, sub.slice, sub.sample, str(cast), x, y)
         index = self._capture_cache["pixel_history"]
         if self._replay_epoch:
-            cached = index.get(key)
+            cached = index.get(key, window)
             if cached is not None:
                 stats["history_hits"] += 1
                 return cached
@@ -114,13 +115,19 @@ class PixelProbeMixin:
         stats["history_calls"] += 1
         history = controller.PixelHistory(texture.resourceId, x, y, sub, cast)
         self._analysis_check_fatal(controller)
-        rows = [_json(item) for item in history if int(item.eventId) <= eid]
-        if self._replay_epoch and not any("serialization_error" in row for row in rows):
-            if not index.put(key, rows):
-                stats["uncached"] += 1
-        return rows
+        items = (_json(item) for item in history if int(item.eventId) <= eid)
+        if window is None:
+            # Draw diagnostics need every fragment, not just the returned page.
+            items = list(items)
+            del history
+            if not self._replay_epoch:
+                return items
+        stored = index.put(key if self._replay_epoch else None, items, window)
+        if self._replay_epoch and not stored:
+            stats["uncached"] += 1
+        return items if window is None else window
 
-    def _p3_pixels(self, controller, params, *, full_history=False):
+    def _p3_pixels(self, controller, params, *, full_history=False, positioned=False):
         points = params["points"]
         check_points(points, not full_history)
         include = params.get("include", ["pick", "history"])
@@ -150,13 +157,28 @@ class PixelProbeMixin:
                 unique[x, y]["error"] = "OUTSIDE_TEXTURE"
 
         # Pick from the selected event before PixelHistory can run internal replays.
-        positioned = False
         def prepare():
             nonlocal positioned
             if not positioned:
                 self._set_frame_event(controller, eid, force=True)
                 self._analysis_check_fatal(controller)
                 positioned = True
+
+        def collect_history(x, y, row):
+            # One native read per coordinate, even for nonadjacent continuation pages.
+            offsets = {p.get("offset", 0) for p in points if (p["x"], p["y"]) == (x, y)}
+            window = None if full_history else HistoryWindow(offsets, limit, "pick_pixel" in row)
+            rows = self._pixel_rows(controller, texture, sub, cast, eid, x, y, stats, prepare, window)
+            row["conflicts"] = observation_conflicts(
+                row, rows, texture.format.Name(), params.get("type_cast", "Typeless"))
+            if full_history:
+                return {0: dict(items=rows, offset=0, count=len(rows), total=len(rows), next_offset=None)}
+            pages = {}
+            for offset in offsets:
+                page, _ = _page(dict(offset=offset, limit=limit), rows, lambda item: item)
+                page["count"] = len(page["items"])
+                pages[offset] = page
+            return pages
 
         for operation in ("pick", "history"):
             if operation not in include:
@@ -175,7 +197,7 @@ class PixelProbeMixin:
                         self._analysis_check_fatal(controller)
                         row["pick_pixel"] = dict(x=x, y=y, rid=rid, value=_json(value))
                     else:
-                        row["rows"] = self._pixel_rows(controller, texture, sub, cast, eid, x, y, stats, prepare)
+                        row["pages"] = collect_history(x, y, row)
                 except _ReplayFatalError:
                     raise
                 except Exception as exc:
@@ -187,24 +209,17 @@ class PixelProbeMixin:
         for index, point in enumerate(points):
             x, y = point["x"], point["y"]
             row = unique[x, y]
-            sample = dict(index=index, **{k: v for k, v in row.items() if k != "rows"})
+            sample = dict(index=index, **{k: v for k, v in row.items() if k != "pages"})
             for key in ("error", "pick_pixel_error", "pixel_history_error"):
                 if key in sample:
                     errors.append(dict(scope=key, index=index, code=sample[key] if key == "error" else "READ_FAILED",
                                        message=sample[key]))
             if sample.get("error") == "QUERY_BUDGET":
                 pending.append(index)
-            if "rows" in row:
-                rows = row["rows"]
-                sample["conflicts"] = observation_conflicts(
-                    sample, rows, texture.format.Name(), params.get("type_cast", "Typeless"))
+            if "pages" in row:
                 if sample["conflicts"]:
                     missing.append(dict(scope="sample", index=index, code="VALUE_CONFLICT"))
-                if full_history:
-                    page = dict(items=rows, offset=0, count=len(rows), total=len(rows), next_offset=None)
-                else:
-                    page, _ = _page(dict(point, limit=limit), rows, lambda item: item)
-                    page["count"] = len(page["items"])
+                page = row["pages"][point.get("offset", 0)]
                 sample["pixel_history"] = dict(page, x=x, y=y, rid=rid, complete=True)
             samples.append(sample)
         return dict(event_id=eid, rid=rid, format=texture.format.Name(), samples=samples,

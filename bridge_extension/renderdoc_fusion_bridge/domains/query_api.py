@@ -27,6 +27,7 @@ import renderdoc as rd
 from .base import ReplayFatalBridgeError
 
 from .inventory import _plain
+from .pixel_history_index import HistoryWindow
 
 
 MAX_QUERY_BYTES = 1024 * 1024
@@ -265,7 +266,10 @@ class QueryAPIServiceMixin:
         def collect(controller):
             texture, sub, x, y, cast = self._query_pixel(controller, params)
             stats = dict(history_calls=0, history_hits=0, uncached=0)
-            history = self._pixel_rows(controller, texture, sub, cast, int(params["eid"]), x, y, stats)
+            window = HistoryWindow([_integer(params, "offset", 0)],
+                                   _integer(params, "limit", 100, MAX_QUERY_ITEMS, 1), False)
+            history = self._pixel_rows(controller, texture, sub, cast, int(params["eid"]), x, y, stats,
+                                       window=window)
             page, truncated = _page(params, history, lambda item: item)
             page.update({"rid": str(texture.resourceId), "x": x, "y": y})
             return page, truncated

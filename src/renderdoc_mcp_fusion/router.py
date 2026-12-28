@@ -1,10 +1,12 @@
 import asyncio
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import tempfile
 import uuid
 import time
 
@@ -48,7 +50,7 @@ BATCH_NATIVE_READONLY_TOOLS = frozenset((
 def validate_export(name, args):
     if name in ("export_buffer", "export_texture", "export_render_target", "export_mesh", "export_drawcall", "export_to_unity"):
         require(type(args.get("compute_hash", False)) is bool, "INVALID_ARGUMENT", "Expected boolean compute_hash")
-    if name not in ("export_buffer", "export_texture", "export_render_target"):
+    if name not in ("export_buffer", "export_texture", "export_textures", "export_render_target"):
         return
     eid = args.get("event_id")
     require(type(eid) is int and 1 <= eid < 2**32, "INVALID_ARGUMENT", "Expected event_id in 1..4294967295")
@@ -59,6 +61,20 @@ def validate_export(name, args):
     elif name == "export_texture":
         fmt = args.get("format", "PNG")
         require(type(fmt) is str and fmt in ("PNG", "HDR", "DDS"), "INVALID_ARGUMENT", "Expected format in PNG, HDR, DDS")
+    elif name == "export_textures":
+        items = args.get("items")
+        require(set(args) == {"event_id", "items"} and isinstance(items, list) and 1 <= len(items) <= 8,
+                "INVALID_ARGUMENT", "Expected event_id and 1 to 8 texture items")
+        for index, item in enumerate(items):
+            require(isinstance(item, dict) and set(item) == {"resource_id", "format", "output_path"},
+                    "INVALID_ARGUMENT", f"items[{index}] requires resource_id, format and output_path only")
+            rid, fmt, dest = item["resource_id"], item["format"], item["output_path"]
+            require(isinstance(rid, str) and re.fullmatch(r"(?:ResourceId::)?[1-9][0-9]*", rid),
+                    "INVALID_ARGUMENT", f"Invalid texture ID at items[{index}]")
+            require(fmt in ("PNG", "HDR", "DDS") and isinstance(dest, str) and "\0" not in dest
+                    and Path(dest).is_absolute() and os.path.splitext(dest)[1].lower() == "." + fmt.lower()
+                    and (os.name != "nt" or ":" not in os.path.splitdrive(dest)[1]),
+                    "INVALID_ARGUMENT", f"items[{index}] requires an absolute file path matching PNG, HDR or DDS")
     elif name == "export_render_target":
         target = args.get("target", 0)
         require(type(target) is int and 0 <= target <= 7, "INVALID_ARGUMENT", "Expected target in 0..7")
@@ -115,7 +131,7 @@ class CaptureSession:
 
 
 HEADLESS_BLOCKED = {
-    "open_capture", "capture_frame", "export_render_target", "export_texture", "export_buffer", "export_snapshot",
+    "open_capture", "capture_frame", "export_render_target", "export_texture", "export_textures", "export_buffer", "export_snapshot",
     "shader_build", "shader_replace", "shader_restore", "shader_restore_all",
     "load_capture_b", "open_capture_b", "close_capture", "close_capture_b",
 }
@@ -514,7 +530,8 @@ class Router:
             return {"loaded": False, "session": vars(session), "replay_state": "idle",
                 "engine_running": False, "will_reopen_on_query": True}
         validate_export(name, args)
-        selected = await self.require_session(verify_gui_capture=not self._session_verified)
+        selected = await self.require_session(reopen_headless=name != "export_textures",
+                                              verify_gui_capture=not self._session_verified)
         backend = self.session.backend
         if name == "batch_query":
             return await self._dispatch_batch(selected, backend, args)
@@ -617,6 +634,10 @@ class Router:
                 "offset": args.get("offset", 0),
                 "size": args.get("length", 0),
             }, compute_hash=compute_hash)
+        if name == "export_textures":
+            require(backend == "gui" and "export_textures_v1" in self.features, "UNSUPPORTED_OPERATION",
+                    "export_textures requires a GUI window with the export_textures_v1 bridge feature")
+            return await self._export_textures(selected, eid, args["items"])
         if name == "export_texture":
             fmt = args.get("format", "PNG")
             if backend != "gui":
@@ -681,6 +702,45 @@ class Router:
     def _headless_rid(rid):
         text = str(rid)
         return text if text.startswith("ResourceId::") else "ResourceId::" + text
+
+    async def _export_textures(self, selected, eid, items):
+        # Keep SaveTexture away from final paths, even if the GUI outlives the
+        # request. Same-volume staging allows exclusive publication without copying.
+        try:
+            paths = [Path(item["output_path"]) for item in items]
+            paths = [path.parent.resolve() / path.name for path in paths]
+            destinations = set(paths)
+            require(len(destinations) == len(paths) and all(destinations.isdisjoint(p.parents) for p in paths),
+                    "INVALID_ARGUMENT", "Duplicate or conflicting texture output paths")
+            for path in paths:
+                require(not os.path.lexists(path), "OUTPUT_EXISTS", f"Output already exists: {path}")
+            with ExitStack() as staging:
+                folders, native = {}, []
+                for index, (path, item) in enumerate(zip(paths, items)):
+                    if path.parent not in folders:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        folders[path.parent] = staging.enter_context(
+                            tempfile.TemporaryDirectory(prefix=".fusion-", dir=path.parent))
+                    source = Path(folders[path.parent]) / f"{index}{path.suffix}"
+                    native.append({"rid": item["resource_id"], "format": item["format"], "dest": str(source)})
+                result = await selected.call("export_textures", {"eid": eid, "items": native})
+                data = result.get("data")
+                rows = data.get("items") if isinstance(data, dict) else None
+                require(isinstance(rows, list) and len(rows) == len(items), "EXPORT_FAILED",
+                        "GUI returned an incomplete texture batch")
+                for index, (row, request, path) in enumerate(zip(rows, native, paths)):
+                    source = Path(request["dest"])
+                    require(isinstance(row, dict) and row.get("rid") == request["rid"]
+                            and row.get("format") == request["format"] and row.get("path") == str(source)
+                            and not row.get("error") and not source.is_symlink() and source.is_file()
+                            and source.stat().st_size > 0, "EXPORT_FAILED", f"Invalid texture result at items[{index}]")
+                    require(not os.path.lexists(path), "OUTPUT_EXISTS", f"Output already exists: {path}")
+                for row, path in zip(rows, paths):
+                    _publish(Path(row["path"]), path)
+                    row.update(path=str(path), requested_dest=str(path))
+                return result
+        except OSError as exc:
+            raise FusionError("EXPORT_FAILED", str(exc)) from exc
 
     async def _export_file(self, selected, name, path, extension, params, *, compute_hash):
         # The engine creates an exclusive sibling and publishes without replacement to
@@ -787,7 +847,7 @@ class Router:
             for item in value["items"]:
                 if item["ok"]:
                     self._note_epoch(item["tool"], item["data"])
-        elif name in P3_FEATURES or name in {"get_bindings", "get_capture_status", "call_backend_tool"}:
+        elif name in P3_FEATURES or name in {"get_bindings", "get_capture_status", "call_backend_tool", "export_textures"}:
             inner = value.get("result", value) if name == "get_bindings" else value
             if name == "get_capture_status":
                 inner = value.get("capture", {})

@@ -1,10 +1,13 @@
 """Debug and export-oriented services."""
 
 import os
+import re
 import tempfile
 import hashlib
 
 import renderdoc as rd
+
+from .analysis import _ReplayFatalError
 
 
 def export_hash_requested(params):
@@ -262,6 +265,86 @@ class ExportServiceMixin:
             "err": None if result["path"] else {"code": "save_failed", "msg": result["error"]},
             "meta": {"cap": "active", "truncated": False},
         }
+
+    def export_textures(self, params):
+        """Write only the gateway's private staging files, in one replay invocation."""
+        if not self.ctx.IsCaptureLoaded():
+            return self._no_capture()
+        if not isinstance(params, dict):
+            return self._query_error("invalid_params", "Expected an object")
+        eid, items = params.get("eid"), params.get("items")
+        if (set(params) != {"eid", "items"} or type(eid) is not int or not 1 <= eid <= 0xffffffff
+                or not isinstance(items, list) or not 1 <= len(items) <= 8):
+            return self._query_error("invalid_params", "Expected eid and 1 to 8 textures")
+        seen = set()
+        for index, item in enumerate(items):
+            if not isinstance(item, dict) or set(item) != {"rid", "format", "dest"}:
+                return self._query_error("invalid_params", "Invalid fields at items[{}]".format(index))
+            rid, fmt, dest = item["rid"], item["format"], item["dest"]
+            if (not isinstance(rid, str) or not re.fullmatch(r"(?:ResourceId::)?[1-9][0-9]*", rid)
+                    or fmt not in ("PNG", "DDS", "HDR") or not isinstance(dest, str) or "\0" in dest
+                    or not os.path.isabs(dest) or os.path.splitext(dest)[1].lower() != "." + fmt.lower()
+                    or (os.name == "nt" and ":" in os.path.splitdrive(dest)[1])):
+                return self._query_error("invalid_params", "Invalid texture at items[{}]".format(index))
+            key = os.path.normcase(os.path.realpath(dest))
+            if key in seen or os.path.lexists(dest):
+                return self._query_error("invalid_params", "Expected distinct fresh staging files")
+            seen.add(key)
+
+        self._ensure_capture_cache()
+        capture_key = self._cached_capture_key
+        if capture_key is None:
+            return self._query_error("capture_changed", "Capture is no longer available")
+        before = self._replay_seeks
+
+        def collect(controller):
+            # Some embedded Python builds swallow exceptions raised in BlockInvoke.
+            try:
+                self._query_eid(controller, params)
+                textures = []
+                for index, item in enumerate(items):
+                    texture = self._usage_resource(controller, item["rid"], True)
+                    if texture is None:
+                        return self._query_error("invalid_params", "Texture not found at items[{}]: {}".format(
+                            index, item["rid"]))
+                    textures.append(texture.resourceId)
+            except (TypeError, ValueError, KeyError) as exc:
+                return self._query_error("invalid_params", str(exc))
+            except Exception as exc:
+                return self._query_error("replay_error", str(exc))
+            rows = []
+            try:
+                self._set_frame_event(controller, eid, force=True)
+                self._analysis_check_fatal(controller)
+                for index, (item, resolved) in enumerate(zip(items, textures)):
+                    dest, fmt = item["dest"], item["format"]
+                    save = self._texture_save_options(resolved, fmt, "Typeless")
+                    # Reserve exclusively: SaveTexture opens the name again in write mode.
+                    with open(dest, "xb"):
+                        pass
+                    status = controller.SaveTexture(save, dest)
+                    self._analysis_check_fatal(controller)
+                    if status.code != rd.ResultCode.Succeeded:
+                        raise RuntimeError(status.Message())
+                    if not os.path.getsize(dest):
+                        raise RuntimeError("SaveTexture wrote an empty file")
+                    rows.append({"schema_version": 2, "rid": item["rid"], "path": dest,
+                                 "requested_dest": dest, "format": fmt, "type_cast": "Typeless", "error": None})
+            except _ReplayFatalError as exc:
+                return self._query_error("replay_fatal_error", str(exc))
+            except Exception as exc:
+                return self._query_error("save_failed", "items[{}]: {}".format(len(rows), exc))
+            return self._analysis_envelope({"items": rows, "replay_epoch": self._replay_epoch})
+
+        result = self._replay_invoke(collect)
+        if not result or not result.get("ok"):
+            self._replay_dirty = True
+            return result or self._query_error("save_failed", "Replay did not complete")
+        if capture_key != self._capture_key():
+            self.invalidate_capture_cache()
+            return self._query_error("capture_changed", "Capture changed during texture export")
+        result["meta"]["replay_seeks"] = self._replay_seeks - before
+        return result
 
     def save_event_output_texture(self, params):
         eid = params.get("eid")
@@ -557,6 +640,16 @@ class ExportServiceMixin:
                 return rid
         return None
 
+    @staticmethod
+    def _texture_save_options(resolved, dest, cast_name):
+        save = rd.TextureSave()
+        save.typeCast = getattr(rd.CompType, cast_name)
+        save.resourceId = resolved
+        save.destType = getattr(rd.FileType, dest) if dest in ("DDS", "HDR") else rd.FileType.PNG
+        save.alpha = rd.AlphaMapping.Preserve
+        save.mip = save.slice.sliceIndex = -1 if dest == "DDS" else 0
+        return save
+
     def _save_texture_resource(self, controller, rid, dest, dest_path, eid, overwrite, prefix, type_cast=None):
         result = {"schema_version": 2, "path": None, "error": None}
         casts = {name.lower(): name for name in ("Typeless", "Float", "UNorm", "SNorm", "UInt", "SInt", "Depth", "Double", "UScaled", "SScaled")}
@@ -566,8 +659,6 @@ class ExportServiceMixin:
             return result
         cast_name = casts[requested_cast]
         result["type_cast"] = cast_name
-        save = rd.TextureSave()
-        save.typeCast = getattr(rd.CompType, cast_name)
         resolved = None
         for tex in controller.GetTextures():
             if str(tex.resourceId) == str(rid):
@@ -577,22 +668,8 @@ class ExportServiceMixin:
             result["error"] = "Texture resource not found in current capture"
             return result
 
-        save.resourceId = resolved
-        ext = "png"
-        if dest == "HDR":
-            save.destType = rd.FileType.HDR
-            ext = "hdr"
-        elif dest == "DDS":
-            save.destType = rd.FileType.DDS
-            ext = "dds"
-            save.mip = -1
-            save.slice.sliceIndex = -1
-        else:
-            save.destType = rd.FileType.PNG
-        save.alpha = rd.AlphaMapping.Preserve
-        if dest != "DDS":
-            save.mip = 0
-            save.slice.sliceIndex = 0
+        save = self._texture_save_options(resolved, dest, cast_name)
+        ext = dest.lower() if dest in ("DDS", "HDR") else "png"
 
         try:
             out_path = self._resolve_export_path(dest_path, prefix, rid, eid, ext, overwrite)

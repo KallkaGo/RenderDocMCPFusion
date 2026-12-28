@@ -1,5 +1,6 @@
 """P3 integration checks. Only the test-owned Vulkan replay is opened."""
 import sys
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -58,6 +59,68 @@ class CacheChecks(unittest.TestCase):
         read(2, 0)
         self.assertEqual(read(1, 100), pages[1])
         self.assertEqual(controller.PixelHistory.call_count, 3)
+
+    def test_disjoint_pages_keep_final_observation_and_order(self):
+        with patch.dict(sys.modules, renderdoc=SimpleNamespace()):
+            from domains.pixel_probe import PixelProbeMixin
+            from domains.query_api import QueryAPIServiceMixin
+        probe = PixelProbeMixin()
+        probe._replay_epoch = "test"
+        cache = PixelHistoryIndex()
+        probe._capture_cache = {"pixel_history": cache}
+        probe._analysis_check_fatal = lambda controller: None
+        probe._set_frame_event = Mock()
+        tex = SimpleNamespace(resourceId=8, msSamp=1, width=10, height=10,
+                              format=SimpleNamespace(Name=lambda: "R32_UINT"))
+        sub = SimpleNamespace(mip=0, slice=0, sample=0)
+        probe._query_eid = lambda *_: 11
+        probe._query_resource = lambda *_: tex
+        probe._query_subresource = lambda *_: sub
+        probe._query_cast = lambda *_: "Typeless"
+        fragments = [SimpleNamespace(eventId=11, primitiveID=i,
+                                     postMod={"col": {"uintValue": [int(i == 450)]}}) for i in range(451)]
+        controller = SimpleNamespace(PixelHistory=Mock(return_value=fragments),
+                                     PickPixel=Mock(return_value={"uintValue": [0]}))
+        params = dict(points=[dict(x=1, y=1, offset=i) for i in (350, 98, 0, 98, 500)],
+                      expected_epoch="test", limit=4)
+        cold = probe._p3_pixels(controller, params)
+        warm = probe._p3_pixels(controller, params)
+        self.assertEqual(cold["samples"], warm["samples"])
+        self.assertEqual(warm["stats"]["history_hits"], 1)
+        self.assertEqual([m["index"] for m in warm["missing"]], list(range(5)))
+        for i, sample in enumerate(cold["samples"]):
+            start = params["points"][i]["offset"]
+            page = sample["pixel_history"]
+            self.assertEqual(page["total"], 451)
+            self.assertEqual(sample["conflicts"], ["R"])
+            self.assertEqual(page["items"], [vars(f) for f in fragments[start:start+4]])
+        with patch("domains.pixel_history_index.json.loads", wraps=json.loads) as decode:
+            history = probe._p3_pixels(controller, dict(params, points=params["points"][:1], include=["history"]))
+            self.assertEqual(decode.call_count, 1)
+            self.assertTrue(history["complete"])
+        probe._query_pixel = lambda *_: (tex, sub, 1, 1, "Typeless")
+        probe._query = lambda p, collect, **kw: collect(controller)
+        page, more = QueryAPIServiceMixin.pixel_history(probe, dict(eid=11, offset=98, limit=4))
+        self.assertTrue(more)
+        self.assertEqual(page["items"], cold["samples"][1]["pixel_history"]["items"])
+        probe._set_frame_event.reset_mock()
+        full = probe._p3_pixels(controller, dict(points=[dict(x=1, y=1)]), full_history=True, positioned=True)
+        probe._set_frame_event.assert_not_called()
+        self.assertEqual(full["samples"][0]["pixel_history"]["items"], [vars(f) for f in fragments])
+        controller.PixelHistory.assert_called_once()
+
+    def test_over_budget_is_not_a_partial_cache_hit(self):
+        from domains.pixel_history_index import HistoryWindow
+        cache = PixelHistoryIndex(max_item=5000)
+        rows = [dict(eventId=i, payload="a" * 80) for i in range(402)]
+        window = HistoryWindow([199], 2, True)
+        self.assertFalse(cache.put(1, iter(rows), window))
+        self.assertIsNone(cache.get(1))
+        self.assertEqual(len(window), len(rows))
+        self.assertEqual([window[199], window[200], window[-1]], [rows[199], rows[200], rows[-1]])
+        self.assertEqual(set(window.kept), {1, 2})
+        self.assertFalse(cache.put(2, [{"value": {"serialization_error": "bad"}}]))
+        self.assertEqual(cache.size, 0)
 
     def test_public_contract(self):
         specs = dict((name, spec) for name, _, spec in SPECS)
