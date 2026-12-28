@@ -272,7 +272,7 @@ class ExportServiceMixin:
         }
 
     def export_textures(self, params):
-        """Write only the gateway's private staging files, in one replay invocation."""
+        """One replay invocation, with staged files and/or one-use local preview streams."""
         if not self.ctx.IsCaptureLoaded():
             return self._no_capture()
         if not isinstance(params, dict):
@@ -283,6 +283,14 @@ class ExportServiceMixin:
             return self._query_error("invalid_params", "Expected eid and 1 to 8 textures")
         seen = set()
         for index, item in enumerate(items):
+            if isinstance(item, dict) and set(item) == {"rid", "format", "preview_id"}:
+                token = item["preview_id"]
+                if (os.name != "nt" or item["format"] != "TGA" or "TGA" not in BATCH_TEXTURE_FORMATS
+                        or not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token) or token in seen
+                        or not isinstance(item["rid"], str) or not re.fullmatch(r"(?:ResourceId::)?[1-9][0-9]*", item["rid"])):
+                    return self._query_error("invalid_params", "Invalid preview at items[{}]".format(index))
+                seen.add(token)
+                continue
             if not isinstance(item, dict) or set(item) != {"rid", "format", "dest"}:
                 return self._query_error("invalid_params", "Invalid fields at items[{}]".format(index))
             rid, fmt, dest = item["rid"], item["format"], item["dest"]
@@ -322,19 +330,28 @@ class ExportServiceMixin:
                 self._set_frame_event(controller, eid, force=True)
                 self._analysis_check_fatal(controller)
                 for index, (item, resolved) in enumerate(zip(items, textures)):
-                    dest, fmt = item["dest"], item["format"]
+                    fmt = item["format"]
                     save = self._texture_save_options(resolved, fmt, "Typeless")
-                    # Reserve exclusively: SaveTexture opens the name again in write mode.
-                    with open(dest, "xb"):
-                        pass
+                    if "preview_id" in item:
+                        # Same RenderDoc encoder and alpha mapping. Only an opaque ID crosses the bridge.
+                        dest = r"\\.\pipe\rdc-preview-" + item["preview_id"]
+                    else:
+                        dest = item["dest"]
+                        # Reserve exclusively: SaveTexture opens the name again in write mode.
+                        with open(dest, "xb"):
+                            pass
                     status = controller.SaveTexture(save, dest)
                     self._analysis_check_fatal(controller)
                     if status.code != rd.ResultCode.Succeeded:
                         raise RuntimeError(status.Message())
-                    if not os.path.getsize(dest):
-                        raise RuntimeError("SaveTexture wrote an empty file")
-                    rows.append({"schema_version": 2, "rid": item["rid"], "path": dest,
-                                 "requested_dest": dest, "format": fmt, "type_cast": "Typeless", "error": None})
+                    row = {"schema_version": 2, "rid": item["rid"], "format": fmt, "type_cast": "Typeless", "error": None}
+                    if "preview_id" in item:
+                        row["preview_id"] = item["preview_id"]
+                    else:
+                        if not os.path.getsize(dest):
+                            raise RuntimeError("SaveTexture wrote an empty file")
+                        row.update(path=dest, requested_dest=dest)
+                    rows.append(row)
             except _ReplayFatalError as exc:
                 return self._query_error("replay_fatal_error", str(exc))
             except Exception as exc:

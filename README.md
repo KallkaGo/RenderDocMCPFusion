@@ -114,7 +114,7 @@ python -m renderdoc_mcp_fusion --print-config
 
 #### 批量导出同一事件的纹理
 
-如果 `open_capture` 返回的 `data.features` 包含 `export_textures_v1`，可调用 `export_textures` 导出多张纹理，也可以像下面这样把同一张纹理存成两种格式。每项都要指定尚不存在的绝对文件路径，路径不能重复，扩展名须与格式一致。
+如果 `open_capture` 返回的 `data.features` 包含 `export_textures_v1`，可调用 `export_textures` 导出多张纹理，也可以像下面这样把同一张纹理存成两种格式。写入文件的项要指定尚不存在的绝对文件路径，路径不能重复，扩展名须与格式一致。
 
 ```json
 {
@@ -129,7 +129,11 @@ python -m renderdoc_mcp_fusion --print-config
 
 每批只定位一次事件，再依次调用 RenderDoc 的 `SaveTexture`。与单张导出一样，DDS 保留全部 Mip 级别和数组切片，PNG 和 HDR 只取第 0 级、第 0 层。响应不含图像数据，`data.data.items` 按输入顺序返回 `rid`、`format` 和 `path`，定位次数见 `data.meta.replay_seeks`。
 
-需要快速生成临时预览时，如果 `open_capture.data.features` 还有 `export_textures_tga_v1`，可把上例第一项换成 `"format": "TGA"` 和对应的 `.tga` 路径。TGA 与 PNG 使用相同的第 0 级、第 0 层和 Alpha 保留设置，临时文件通常更大。TGA 只走 GUI 的 `export_textures`，单张也可传一项；没有该特性时直接选 PNG。
+**只需要预览时**，Windows GUI 若声明 `export_textures_memory_v1`，可把上例第一项换成 `{"resource_id":"ResourceId::97","format":"TGA","preview_id":"<32 位小写十六进制随机串>"}`。RenderDoc 直接把第 0 级、第 0 层（含 Alpha）写入本机管道，不产生 TGA 文件。可与 DDS 文件同批请求。
+
+每张图使用新的 `preview_id`（如 `secrets.token_hex(16)`）。调用前，客户端先创建单实例、拒绝远程连接的入站字节管道 `\\.\pipe\rdc-preview-<preview_id>`，在请求期间并行读取至写端关闭。回执以 `preview_id` 代替 `path`。整批成功并核对回放版本、各项顺序和 ID 后再使用图像，失败则丢弃并关闭管道。
+
+需要 TGA 文件时，`export_textures_tga_v1` 支持 `"format": "TGA"` 和对应的 `.tga` 路径。TGA 和 PNG 的层级和 Alpha 设置相同。TGA 只走 GUI 的 `export_textures`，单张也可传一项；没有该特性时选 PNG。
 
 Fusion 先暂存并核对全部文件，再逐个移到目标路径。任一项失败，整批调用报错。如果其他进程在此期间抢占了目标路径，已移到目标目录的文件可能仍在，重试前请检查输出目录。
 

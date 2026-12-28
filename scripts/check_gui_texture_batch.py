@@ -1,5 +1,7 @@
 """Offline checks through the shared router and bridge; no RenderDoc process."""
 from pathlib import Path
+import os
+import secrets
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as Obj
@@ -132,6 +134,36 @@ class TextureBatch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.saves, [("ResourceId::97", "DDS", -1, -1, "Preserve", "Typeless"),
                                       ("ResourceId::97", "TGA", 0, 0, "Preserve", "Typeless")])
         self.assertEqual([r["format"] for r in result["data"]["items"]], ["DDS", "TGA"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows preview pipe")
+    async def test_memory_preview_shares_seek_with_file_and_never_gets_a_path(self):
+        import _winapi
+        token = secrets.token_hex(16)
+        preview = dict(resource_id="ResourceId::97", format="TGA", preview_id=token)
+        native = self.items[1]
+        items = [preview, native]
+        schemas = {name: Draft202012Validator(spec) for name, _, spec in SPECS}
+        schemas["export_textures"].validate(dict(event_id=11, items=items, capture_id=self.handle))
+        for bad in (dict(preview, preview_id="../a"), dict(preview, format="DDS"),
+                    dict(preview, output_path=native["output_path"])):
+            await self.reject("INVALID_ARGUMENT", items=[bad])
+        await self.reject("INVALID_ARGUMENT", items=[preview, preview])
+        self.router.features.remove("export_textures_memory_v1")
+        await self.reject("UNSUPPORTED_OPERATION", items=items)
+        self.assertEqual(self.invokes, 0)
+        self.router.features.add("export_textures_memory_v1")
+        pipe = _winapi.CreateNamedPipe(r"\\.\pipe\rdc-preview-" + token, _winapi.PIPE_ACCESS_INBOUND,
+                                       0, 1, 0, 4096, 0, 0)
+        try:
+            rows = (await self.export(items=items))["data"]["data"]["items"]
+            self.assertEqual(_winapi.ReadFile(pipe, 64)[0], b"native")
+        finally:
+            _winapi.CloseHandle(pipe)
+        self.assertEqual(self.seeks, [(11, True)])
+        self.assertEqual(rows[0]["preview_id"], token)
+        self.assertNotIn("path", rows[0])
+        self.assertEqual(Path(rows[1]["path"]).read_bytes(), b"native")
+        self.assertEqual(set(self.out.iterdir()), {self.capture, Path(native["output_path"])})
 
     async def test_invalid_inputs_never_write(self):
         spec = next(spec for name, _, spec in SPECS if name == "export_textures")

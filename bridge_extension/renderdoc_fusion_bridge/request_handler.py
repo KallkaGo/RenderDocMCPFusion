@@ -1,5 +1,6 @@
 """Request routing for the qrenderdoc bridge extension."""
 
+import os
 import time
 
 from .observe import CaptureStatusService, ObserveService
@@ -12,6 +13,8 @@ from .domains.pixel_probe import FEATURES as ANALYSIS_FEATURES
 FEATURES = ANALYSIS_FEATURES + ["export_textures_v1"]
 if "TGA" in BATCH_TEXTURE_FORMATS:
     FEATURES.append("save_tga_v1")
+    if os.name == "nt":
+        FEATURES.append("save_tga_pipe_v1")
 
 
 class RequestHandler:

@@ -65,12 +65,21 @@ def validate_export(name, args):
         items = args.get("items")
         require(set(args) == {"event_id", "items"} and isinstance(items, list) and 1 <= len(items) <= 8,
                 "INVALID_ARGUMENT", "Expected event_id and 1 to 8 texture items")
+        previews = set()
         for index, item in enumerate(items):
-            require(isinstance(item, dict) and set(item) == {"resource_id", "format", "output_path"},
-                    "INVALID_ARGUMENT", f"items[{index}] requires resource_id, format and output_path only")
-            rid, fmt, dest = item["resource_id"], item["format"], item["output_path"]
+            require(isinstance(item, dict) and set(item) in ({"resource_id", "format", "output_path"},
+                                                             {"resource_id", "format", "preview_id"}),
+                    "INVALID_ARGUMENT", f"items[{index}] needs one texture destination")
+            rid, fmt = item["resource_id"], item["format"]
             require(isinstance(rid, str) and re.fullmatch(r"(?:ResourceId::)?[1-9][0-9]*", rid),
                     "INVALID_ARGUMENT", f"Invalid texture ID at items[{index}]")
+            if "preview_id" in item:
+                token = item["preview_id"]
+                require(fmt == "TGA" and isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token)
+                        and token not in previews, "INVALID_ARGUMENT", f"Invalid preview at items[{index}]")
+                previews.add(token)
+                continue
+            dest = item["output_path"]
             require(fmt in ("PNG", "HDR", "DDS", "TGA") and isinstance(dest, str) and "\0" not in dest
                     and Path(dest).is_absolute() and os.path.splitext(dest)[1].lower() == "." + fmt.lower()
                     and (os.name != "nt" or ":" not in os.path.splitdrive(dest)[1]),
@@ -264,6 +273,9 @@ class Router:
             self.features.remove("save_tga_v1")
             if "export_textures_v1" in self.features:
                 self.features.add("export_textures_tga_v1")
+                if "save_tga_pipe_v1" in self.features:
+                    self.features.add("export_textures_memory_v1")
+        self.features.discard("save_tga_pipe_v1")
         self.replay_epoch = body.get("replay_epoch") if backend == "gui" else None
         opened = {"session": vars(self.session), "capabilities": self.capabilities(backend), "result": result}
         if self.features:
@@ -646,6 +658,9 @@ class Router:
             if any(item["format"] == "TGA" for item in args["items"]):
                 require("export_textures_tga_v1" in self.features, "UNSUPPORTED_OPERATION",
                         "TGA requires a GUI window with export_textures_tga_v1")
+            if any("preview_id" in item for item in args["items"]):
+                require("export_textures_memory_v1" in self.features, "UNSUPPORTED_OPERATION",
+                        "Memory previews require export_textures_memory_v1")
             return await self._export_textures(selected, eid, args["items"])
         if name == "export_texture":
             fmt = args.get("format", "PNG")
@@ -716,7 +731,7 @@ class Router:
         # Keep SaveTexture away from final paths, even if the GUI outlives the
         # request. Same-volume staging allows exclusive publication without copying.
         try:
-            paths = [Path(item["output_path"]) for item in items]
+            paths = [Path(item["output_path"]) for item in items if "output_path" in item]
             paths = [path.parent.resolve() / path.name for path in paths]
             destinations = set(paths)
             require(len(destinations) == len(paths) and all(destinations.isdisjoint(p.parents) for p in paths),
@@ -725,7 +740,12 @@ class Router:
                 require(not os.path.lexists(path), "OUTPUT_EXISTS", f"Output already exists: {path}")
             with ExitStack() as staging:
                 folders, native = {}, []
-                for index, (path, item) in enumerate(zip(paths, items)):
+                file_paths = iter(paths)
+                for index, item in enumerate(items):
+                    if "preview_id" in item:
+                        native.append({"rid": item["resource_id"], "format": "TGA", "preview_id": item["preview_id"]})
+                        continue
+                    path = next(file_paths)
                     if path.parent not in folders:
                         path.parent.mkdir(parents=True, exist_ok=True)
                         folders[path.parent] = staging.enter_context(
@@ -737,14 +757,23 @@ class Router:
                 rows = data.get("items") if isinstance(data, dict) else None
                 require(isinstance(rows, list) and len(rows) == len(items), "EXPORT_FAILED",
                         "GUI returned an incomplete texture batch")
-                for index, (row, request, path) in enumerate(zip(rows, native, paths)):
-                    source = Path(request["dest"])
+                files = []
+                for index, (row, request) in enumerate(zip(rows, native)):
+                    message = f"Invalid texture result at items[{index}]"
                     require(isinstance(row, dict) and row.get("rid") == request["rid"]
-                            and row.get("format") == request["format"] and row.get("path") == str(source)
-                            and not row.get("error") and not source.is_symlink() and source.is_file()
-                            and source.stat().st_size > 0, "EXPORT_FAILED", f"Invalid texture result at items[{index}]")
+                            and row.get("format") == request["format"] and not row.get("error"),
+                            "EXPORT_FAILED", message)
+                    if "preview_id" in request:
+                        require(row.get("preview_id") == request["preview_id"] and "path" not in row,
+                                "EXPORT_FAILED", message)
+                        continue
+                    source = Path(request["dest"])
+                    require(row.get("path") == str(source) and not source.is_symlink() and source.is_file()
+                            and source.stat().st_size > 0, "EXPORT_FAILED", message)
+                    path = paths[len(files)]
                     require(not os.path.lexists(path), "OUTPUT_EXISTS", f"Output already exists: {path}")
-                for row, path in zip(rows, paths):
+                    files.append((row, path))
+                for row, path in files:
                     _publish(Path(row["path"]), path)
                     row.update(path=str(path), requested_dest=str(path))
                 return result
